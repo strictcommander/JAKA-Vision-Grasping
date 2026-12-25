@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Effects
 import QtQuick.Window
 import Picker 1.0
 
@@ -39,13 +40,13 @@ Window {
         ShaderEffectSource {
             id:paper;anchors.fill:parent; sourceItem:sky; hideSource:true; live:true; smooth:true
         }
-        // 只在无画面时缩采样壁纸，磨砂层不接触相机图像。
-        ShaderEffectSource {
+        // 面板共用一次模糊后的壁纸，不再叠加错位的山脊轮廓。
+        MultiEffect {
             id:softPaper
             anchors.fill:parent; visible:false
-            sourceItem:stage.info.cameraOn ? null : sky
-            textureSize:Qt.size(Math.ceil(width/32),Math.ceil(height/32))
-            smooth:true
+            source:paper; autoPaddingEnabled:false
+            blurEnabled:true; blurMax:32; blur:1
+            layer.enabled:true; layer.smooth:true
         }
         Rectangle {
             width:parent.width;height:110
@@ -88,6 +89,7 @@ Window {
                       leftMargin:18;rightMargin:18;topMargin:14;bottomMargin:14 }
             Side {
                 id:side
+                frostedBackground:softPaper
                 anchors {top:parent.top;bottom:parent.bottom;right:parent.right}
                 width:Math.min(440,Math.max(414,workspace.width*.303))
             }
@@ -95,6 +97,7 @@ Window {
                 anchors { left:parent.left;right:side.left;rightMargin:14;top:parent.top;bottom:parent.bottom }
                 Plate {
                     id:panel
+                    frostedBackground:softPaper
                     anchors {left:parent.left;right:parent.right;top:parent.top;bottom:balls.top;bottomMargin:14}
                     coating:"#bafbfdff"
                     Item {
@@ -105,31 +108,21 @@ Window {
                         Type {height:parent.height;x:29;text:"实时识别";font.pixelSize:18;font.weight:620}
                         Type {anchors.right:parent.right;height:parent.height;text:stage.info.cam.text;color:stage.info.cam.fg;font.pixelSize:13;font.weight:535}
                     }
-                    Rectangle {
+                    Item {
                         id:monitor; objectName:"monitor"
                         anchors { top:legend.bottom;bottom:hints.top;bottomMargin:11;left:parent.left;right:parent.right;leftMargin:12;rightMargin:12 }
-                        color:"transparent"; radius:18
                         Glass {
+                            visible:stage.info.cameraOn
                             anchors.fill:parent; radius:18
-                            source:stage.info.cameraOn ? paper : softPaper
-                            coating:stage.info.cameraOn ? "#ad08182f" : "#c1e4f0ff"
-                            frost:stage.info.cameraOn ? 13 : 24
-                            power:.24; glow:stage.info.cameraOn ? .08 : .42
+                            coating:"#ad08182f"; frost:13; power:.24; glow:.08
                         }
                         CameraFeed { objectName:"camera"; anchors.fill:parent }
-                        Glass {
+                        Row {
                             objectName:"cameraPlaceholder"
                             visible:!stage.info.cameraOn
-                            source:softPaper
-                            anchors.centerIn:parent
-                            width:cameraState.width+46; height:52; radius:26
-                            coating:"#ab203757"; frost:8
-                            Row {
-                                id:cameraState
-                                anchors.centerIn:parent; spacing:11
-                                Mark {icon:"camera";width:23;ink:"white";anchors.verticalCenter:parent.verticalCenter}
-                                Type { text:stage.info.cam.text; font.pixelSize:16;color:"white" }
-                            }
+                            anchors.centerIn:parent; spacing:11
+                            Mark {icon:"camera";width:23;ink:"white";anchors.verticalCenter:parent.verticalCenter}
+                            Type {text:stage.info.cam.text; font.pixelSize:16; color:"white"}
                         }
                     }
                     Column {
@@ -151,6 +144,7 @@ Window {
                         model:3
                         delegate:BallCard {
                             required property int index
+                            frostedBackground:softPaper
                             height:balls.height;width:(balls.width-2*balls.spacing)/3
                             ball:stage.info.balls[index]
                             onExpandedChanged:balls.openCount += expanded ? 1 : -1
@@ -161,6 +155,7 @@ Window {
         }
         Plate {
             id:footer
+            frostedBackground:softPaper
             x:18;width:parent.width-2*x
             height:Math.max(72,status.height+21)
             anchors.bottom:parent.bottom;anchors.bottomMargin:15
