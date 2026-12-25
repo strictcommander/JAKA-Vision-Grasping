@@ -13,9 +13,9 @@ Item {
     readonly property real span: width-32
     readonly property real centerX: 16+ratio*span
     property real pressed: mouse.pressed && enabled ? 1 : 0
-    property real hover: mouse.containsMouse ? 1 : 0
+    property real hover: enabled && (mouse.pressed ? mouse.containsMouse : thumbHover.hovered) ? 1 : 0
     Behavior on pressed { SpringAnimation { spring: 6.4; damping: .34; epsilon: .001 } }
-    Behavior on hover { NumberAnimation { duration: 155 } }
+    Behavior on hover { NumberAnimation { duration: 110; easing.type: Easing.OutQuad } }
     function send(raw) {
         const steps = Math.round((raw-field.low)/field.step)
         const value = Math.min(field.high,Math.max(field.low,field.low+steps*field.step))
@@ -60,6 +60,9 @@ Item {
     }
     Glass {
         id: lens
+        // 圆钮在滑轨的鼠标区域上方接收悬停，按下和拖动仍由滑轨处理。
+        z: 1
+        HoverHandler { id: thumbHover }
         source:texture
         x: slider.centerX-width/2
         y: (slider.height-height)/2
