@@ -39,6 +39,14 @@ Window {
         ShaderEffectSource {
             id:paper;anchors.fill:parent; sourceItem:sky; hideSource:true; live:true; smooth:true
         }
+        // 只在无画面时缩采样壁纸，磨砂层不接触相机图像。
+        ShaderEffectSource {
+            id:softPaper
+            anchors.fill:parent; visible:false
+            sourceItem:stage.info.cameraOn ? null : sky
+            textureSize:Qt.size(Math.ceil(width/32),Math.ceil(height/32))
+            smooth:true
+        }
         Rectangle {
             width:parent.width;height:110
             gradient:Gradient {
@@ -103,14 +111,16 @@ Window {
                         color:"transparent"; radius:18
                         Glass {
                             anchors.fill:parent; radius:18
-                            coating:stage.info.cameraOn ? "#ad08182f" : "#0b08182f"
-                            frost:stage.info.cameraOn ? 13 : 0
-                            power:.24; glow:.08
+                            source:stage.info.cameraOn ? paper : softPaper
+                            coating:stage.info.cameraOn ? "#ad08182f" : "#c1e4f0ff"
+                            frost:stage.info.cameraOn ? 13 : 24
+                            power:.24; glow:stage.info.cameraOn ? .08 : .42
                         }
                         CameraFeed { objectName:"camera"; anchors.fill:parent }
                         Glass {
                             objectName:"cameraPlaceholder"
                             visible:!stage.info.cameraOn
+                            source:softPaper
                             anchors.centerIn:parent
                             width:cameraState.width+46; height:52; radius:26
                             coating:"#ab203757"; frost:8
