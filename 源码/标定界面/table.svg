@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="fill" x1="0.2" y1="0" x2="0.7" y2="1">
+      <stop stop-color="#6bffdb"/><stop offset=".48" stop-color="#00b5ad"/><stop offset="1" stop-color="#006384"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2=".3" y2="1">
+      <stop stop-color="#f5ffff"/><stop offset=".5" stop-color="#6bffdb"/><stop offset="1" stop-color="#b3d6ff"/>
+    </linearGradient>
+    <linearGradient id="ice" x1=".1" y1="0" x2=".45" y2="1">
+      <stop stop-color="#ffffff"/><stop offset=".72" stop-color="#f2fbff"/><stop offset="1" stop-color="#bddfff"/>
+    </linearGradient>
+    <radialGradient id="sun" cx=".32" cy=".25" r=".78">
+      <stop stop-color="#fff8b6"/><stop offset=".52" stop-color="#ffca38"/><stop offset="1" stop-color="#ff812a"/>
+    </radialGradient>
+  </defs>
+  <path fill="url(#fill)" stroke="url(#rim)" stroke-width="4" d="M92 4H164C193 4 214 6 231 23S252 63 252 92V164C252 193 248 216 231 233S193 252 164 252H92C63 252 42 250 25 233S4 193 4 164V92C4 63 8 40 25 23S63 4 92 4Z"/>
+  <path d="M43 142L128 188L213 142V166Q213 174 202 179L142 212Q128 219 114 212L54 179Q43 174 43 166Z" fill="#004c69" fill-opacity=".55"/>
+  <path d="M43 142L128 188L213 142V158Q213 166 202 171L142 204Q128 211 114 204L54 171Q43 166 43 158Z" fill="#b5ffef"/>
+  <path d="M43 129L128 175L213 129V140Q213 147 202 152L142 185Q128 192 114 185L54 152Q43 147 43 140Z" fill="#027786"/>
+  <path d="M40 119L115 78Q128 71 141 78L216 119Q231 127 216 136L141 177Q128 184 115 177L40 136Q25 127 40 119Z" fill="url(#ice)"/>
+  <ellipse cx="128" cy="129" rx="38" ry="19" stroke="#009392" stroke-width="9" fill="none"/>
+  <path d="M128 69V126" fill="none" stroke="#00596f" stroke-width="16" stroke-linecap="round"/>
+  <circle cx="128" cy="62" r="26" stroke="#fff4ca" stroke-width="4" fill="url(#sun)"/>
+</svg>

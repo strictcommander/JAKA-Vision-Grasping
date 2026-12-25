@@ -14,11 +14,14 @@ $table = Join-Path $PSScriptRoot '台面标定源码'
 $joint = Join-Path $PSScriptRoot '联合标定源码'
 $integrated = Join-Path $PSScriptRoot '一体标定源码'
 $picker = Join-Path $PSScriptRoot '抓球源码'
+$cal = Join-Path $PSScriptRoot '标定界面'
+$qml = Join-Path $picker 'qml'
 $icon = Join-Path $table 'app.ico'
 switch ($Target) {
     'table' {
         $name = '台面标定'
-        $entry = Join-Path $table 'app.py'
+        $entry = Join-Path $cal 'table_qt.py'
+        $icon = Join-Path $cal 'table.ico'
     }
     'joint' {
         $name = '桌面机械臂联合标定'
@@ -26,12 +29,12 @@ switch ($Target) {
     }
     'integrated' {
         $name = '棋盘格与机械臂标定'
-        $entry = Join-Path $integrated 'integrated_app.py'
+        $entry = Join-Path $cal 'board_qt.py'
+        $icon = Join-Path $cal 'board.ico'
     }
     'picker' {
         $name = '智能抓球'
         $entry = Join-Path $picker 'pick_qt.py'
-        $qml = Join-Path $picker 'qml'
         $icon = Join-Path $qml 'picker.ico'
     }
 }
@@ -43,7 +46,28 @@ $required = @($python, $entry, $icon, "$table\heights.py", "$table\plane.py")
 $modules = @('PyInstaller', 'tkinter', 'numpy', 'cv2', 'PIL.ImageTk')
 $options = @('--onefile', '--windowed', '--noupx', '--name', $name, '--icon', $icon,
              '--paths', $table, '--paths', $joint, '--paths', $integrated)
-if ($Target -ne 'picker') { $options += @('--add-data', "${icon}:.") }
+if ($Target -eq 'joint') { $options += @('--add-data', "${icon}:.") }
+if ($Target -in 'table', 'integrated') {
+    $pages = @('Action.qml','Tool.qml','Metric.qml','Monitor.qml','Segment.qml','Shell.qml','GridSwitch.qml','Details.qml')
+    $assets = @('Glass.qml','Mark.qml','Pill.qml','Plate.qml','Type.qml','glass.frag.qsb')
+    if ($Target -eq 'table') {
+        $pages += @('Table.qml','table.ico')
+        $assets += @('baseball.svg','tennis.svg','pingpong.svg')
+    } else {
+        $pages += @('Board.qml','Review.qml','board.ico')
+    }
+    $modules += 'PIL.ImageQt'
+    foreach ($page in $pages) {
+        $required += "$cal\$page"
+        $options += @('--add-data', "$cal\$($page):标定界面")
+    }
+    foreach ($asset in $assets) {
+        $required += "$qml\$asset"
+        $options += @('--add-data', "$qml\$($asset):抓球源码/qml")
+    }
+    $required += @("$qml\fonts\Inter.ttf", "$qml\fonts\NotoSansSC.ttf")
+    $options += @('--add-data', "$qml\fonts:抓球源码/qml/fonts")
+}
 if ($Target -in 'table', 'picker') {
     $model = Join-Path $root '识别模型\balls.onnx'
     $hand = Join-Path $root 'vendor\dexhand'
@@ -56,6 +80,8 @@ if ($Target -eq 'picker') {
     $jaka = Join-Path $root 'vendor\jaka\jakaAPI.dll'
     $required += @($jaka, "$qml\Main.qml", "$qml\glass.frag.qsb", "$qml\fonts\Inter.ttf", "$qml\fonts\NotoSansSC.ttf")
     $options += @('--add-data', "${qml}:qml", '--add-binary', "${jaka}:.")
+}
+if ($Target -ne 'joint') {
     foreach ($qt in 'QtCore', 'QtGui', 'QtWidgets', 'QtQml', 'QtQuick', 'QtQuickControls2', 'QtSvg') {
         $modules += "PySide6.$qt"
         $options += @('--hidden-import', "PySide6.$qt")
@@ -103,14 +129,22 @@ from PyInstaller.archive.readers import CArchiveReader
 
 archive, target, source = sys.argv[1:]
 files = {Path(item).as_posix() for item in CArchiveReader(archive).toc}
-required = set() if target == 'picker' else {'app.ico'}
+required = {'app.ico'} if target == 'joint' else set()
+if target in ('table', 'integrated'):
+    required.update(('标定界面/Shell.qml', '标定界面/Monitor.qml', '抓球源码/qml/glass.frag.qsb',
+                     '抓球源码/qml/fonts/Inter.ttf', '抓球源码/qml/fonts/NotoSansSC.ttf',
+                     'PySide6/qml/QtQuick/Effects/qmldir'))
+    required.update(('标定界面/Table.qml','标定界面/table.ico') if target == 'table' else
+                    ('标定界面/Board.qml', '标定界面/Review.qml', '标定界面/board.ico'))
 if target in ('table', 'picker'):
     required.update(('balls.onnx', 'hand_sdk/dexhand.dll', 'hand_sdk/zlgcan.dll',
                      'hand_sdk/kerneldlls/USBCANFD.dll'))
 if target == 'picker':
     qml = Path(source) / 'qml'
     required.update(p.relative_to(qml.parent).as_posix() for p in qml.rglob('*') if p.is_file())
-    required.update(('jakaAPI.dll', 'PySide6/plugins/platforms/qwindows.dll',
+    required.add('jakaAPI.dll')
+if target != 'joint':
+    required.update(('PySide6/plugins/platforms/qwindows.dll',
                      'PySide6/plugins/imageformats/qico.dll', 'PySide6/plugins/imageformats/qsvg.dll'))
     for module in ('QtQml', 'QtQml/Models', 'QtQml/WorkerScript', 'QtQuick', 'QtQuick/Window',
                    'QtQuick/Layouts', 'QtQuick/Templates', 'QtQuick/Controls/Basic'):

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="fill" x1="0.2" y1="0" x2="0.7" y2="1">
+      <stop stop-color="#bfb3ff"/><stop offset=".48" stop-color="#8055f7"/><stop offset="1" stop-color="#4524b5"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2=".3" y2="1">
+      <stop stop-color="#f5ffff"/><stop offset=".5" stop-color="#bfb3ff"/><stop offset="1" stop-color="#b3d6ff"/>
+    </linearGradient>
+    <linearGradient id="ice" x1=".1" y1="0" x2=".45" y2="1">
+      <stop stop-color="#ffffff"/><stop offset=".72" stop-color="#f2fbff"/><stop offset="1" stop-color="#bddfff"/>
+    </linearGradient>
+    <radialGradient id="sun" cx=".32" cy=".25" r=".78">
+      <stop stop-color="#fff8b6"/><stop offset=".52" stop-color="#ffca38"/><stop offset="1" stop-color="#ff812a"/>
+    </radialGradient>
+  </defs>
+  <path fill="url(#fill)" stroke="url(#rim)" stroke-width="4" d="M92 4H164C193 4 214 6 231 23S252 63 252 92V164C252 193 248 216 231 233S193 252 164 252H92C63 252 42 250 25 233S4 193 4 164V92C4 63 8 40 25 23S63 4 92 4Z"/>
+  <path d="M82 45H64Q45 45 45 64V82M174 45H192Q211 45 211 64V82M45 174V192Q45 211 64 211H82M211 174V192Q211 211 192 211H174" fill="none" stroke="#3c149a" stroke-opacity=".32" stroke-linecap="round" stroke-width="19" transform="translate(0 5)"/>
+  <path d="M82 45H64Q45 45 45 64V82M174 45H192Q211 45 211 64V82M45 174V192Q45 211 64 211H82M211 174V192Q211 211 192 211H174" fill="none" stroke="url(#ice)" stroke-linecap="round" stroke-width="18"/>
+  <rect x="68" y="73" width="120" height="120" rx="13" fill="#32117f" opacity=".48"/>
+  <rect x="68" y="68" width="120" height="120" rx="13" fill="url(#ice)"/>
+  <path fill="#271866" d="M108 68H148V108H108ZM68 108H108V148H68ZM148 108H188V148H148ZM108 148H148V188H108Z"/>
+  <rect x="108" y="108" width="40" height="40" fill="url(#sun)"/>
+</svg>
