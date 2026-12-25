@@ -269,7 +269,7 @@ class _Settings:
         elif self.accel.get():
             self.status.configure(text="三指仅调速度", fg=MUTED)
         else:
-            self.status.configure(text="同时保存两组", fg=MUTED)
+            self.status.configure(text="", fg=MUTED)
 
 
 def build_settings(ui, parent):

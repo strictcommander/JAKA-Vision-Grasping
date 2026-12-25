@@ -24,7 +24,7 @@ from vision import CONFIDENCE, Detector
 
 
 CLASSES = ("tennis", "pingpong", "baseball")
-# 相机光心距台面约 53 cm，光心正下方对应画面中心。直径单位为毫米。
+# 默认光心距台面 530 毫米，光心正下方对应画面中心。
 CAMERA_HEIGHT_MM = 530.0
 DIAMETER = {"baseball": 70, "tennis": 60, "pingpong": 40}
 MIN_FRAMES = 5
@@ -32,6 +32,15 @@ MIN_SPAN_S = 0.30
 MAX_GAP_S = 0.50
 WINDOW_S = 0.80
 MAX_DRIFT_MM = 3.0
+
+
+def check_camera_height(mm):
+    # 俯拍时光心必须高于最高的球顶。高度和偏移均以毫米为单位。
+    if type(mm) not in (int, float) or not isfinite(mm) or round(mm, 1) != mm:
+        raise ValueError("摄像头高度需填毫米数，最多一位小数。")
+    if mm <= max(DIAMETER.values()):
+        raise ValueError(f"摄像头高度须大于 {max(DIAMETER.values())} mm。")
+    return float(mm)
 
 
 @dataclass(frozen=True)
@@ -74,6 +83,13 @@ class BallVision:
         self.detector = Detector(model_path)
         _verify_model(self.detector.net)
         self._history = {name: deque() for name in CLASSES}
+        self.camera_height_mm = CAMERA_HEIGHT_MM
+
+    def set_camera_height(self, mm):
+        """仅在识别线程的两帧之间更新，旧坐标不能参与新一轮稳定性判断。"""
+        self.camera_height_mm = check_camera_height(mm)
+        for rows in self._history.values():
+            rows.clear()
 
     def _build_grid(self):
         # 内角点在整张九宫格中的列、行坐标分别为 1 或 2。桌面已经过单应变换，
@@ -133,7 +149,7 @@ class BallVision:
         # 先把视线投到台面，再按相似三角形向相机正下方收回半径与相机高度之比。
         # 台面到机械臂是仿射变换，两套毫米坐标可使用同一比例，不能直接缩放像素。
         projected = self._project(pixel, BALLS[name])
-        ratio = DIAMETER[name] / (2 * CAMERA_HEIGHT_MM)
+        ratio = (DIAMETER[name] / 2) / self.camera_height_mm
         return projected + (self._camera_xy - projected) * ratio
 
     def _stable(self, name, at, xy):

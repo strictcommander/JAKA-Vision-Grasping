@@ -46,10 +46,6 @@ Plate {
             onClicked:board.action("auto_btn")
         }
         Type {
-            text:"棒球 → 网球 → 乒乓球，按此顺序补抓"
-            font.pixelSize:13; color:"#263b56"; font.weight:530
-        }
-        Type {
             width:parent.width; wrapMode:Text.Wrap
             font.pixelSize:13; color:side.dataView.prep_note.fg
             text:side.dataView.prep_note.text

@@ -43,7 +43,7 @@ Item {
     }
     Item {
         id: sliders
-        anchors { top:segment.bottom; topMargin:6; left:parent.left; right:parent.right; bottom:note.top; bottomMargin:2 }
+        anchors { top:segment.bottom; topMargin:6; left:parent.left; right:parent.right; bottom:note.top; bottomMargin:note.visible ? 2 : 0 }
         Repeater {
             model: 7
             delegate: Item {
@@ -98,6 +98,8 @@ Item {
     Type {
         id:note
         anchors.bottom: parent.bottom
+        visible: text.length > 0
+        height: visible ? implicitHeight : 0
         width:parent.width; font.pixelSize:12
         color:cfg.status.fg; text:cfg.status.text
     }

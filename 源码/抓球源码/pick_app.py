@@ -12,7 +12,7 @@ from pathlib import Path
 from queue import SimpleQueue
 import subprocess
 import sys
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, perf_counter
 from types import MappingProxyType
 import tkinter as tk
@@ -34,7 +34,7 @@ from ball_vision import BallVision, MAX_DRIFT_MM
 from grip_motion import CLOSING_DRIVE
 from pick_auto import Automatic, ORDER, available
 from pick_log import RunLog
-from pick_offsets import DEFAULTS, MAX_DOWN, MAX_RIGHT, Offset, load_offsets, save_offsets
+from pick_offsets import Corrections, DEFAULTS, MAX_DOWN, MAX_RIGHT, Offset, load_offsets, save_offsets
 from pick_task import (BALLS, DIAMETER, FRESH, UnconfirmedReturn, Task, confirmed_over_limit, frame,
                        load_home, load_profiles, measure_home, pick_z, save_home, visible)
 
@@ -80,6 +80,7 @@ def open_data(root, model):
 
 class Console:
     standby = cleaning = None
+    pending_height = None
     device_issue = release_error = ""
 
     def __init__(self, root, directory=HOME/"标定结果", model=MODEL):
@@ -89,6 +90,7 @@ class Console:
         self.io_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="待机")
         self.connection = ArmConnection()
         self.events = SimpleQueue()
+        self.scene_lock = Lock()
         self.data = self.scene = self.shown = self.job = self.stream = None
         self.stopping = self.closing = self.open_cal = False
         self.recording = False
@@ -184,7 +186,6 @@ class Console:
         tk.Frame(card,bg=LINE,height=max(1,p(1))).pack(fill="x")
         self.auto_btn = self.button(card,"自动抓取",lambda:self.begin("auto"),True,size=16,pady=9)
         self.auto_btn.pack(fill="x",pady=(p(7),p(4)))
-        self.label(card,"棒球 → 网球 → 乒乓球，按此顺序补抓",13,INK,True).pack(fill="x")
         self.prep_note = self.label(card,"正在读取标定和参数",13,MUTED,True,wraplength=p(342))
         self.prep_note.pack(fill="x")
         safety = rounded_frame(card,"#fff1d9",p(13))
@@ -316,12 +317,21 @@ class Console:
     def frames(self):
         with self.standby.timed("读取标定、模型和三球参数"):
             data = open_data(self.directory,self.model)
+        vision = data[1]
+        vision.set_camera_height(self.offsets.camera_height_mm)
+        self.pending_height = None
         self.events.put(("data",data))
-        with closing(data[1].frames(lambda:self.fixed_positions)) as source:
+        with closing(vision.frames(lambda:self.fixed_positions)) as source:
             for scene in source:
                 if self.halt.is_set():
                     return
-                self.scene=scene
+                # 推理期间可能保存了新高度。发布和清空共用锁，不让旧帧重新进入预检。
+                with self.scene_lock:
+                    if self.pending_height is not None:
+                        vision.set_camera_height(self.pending_height)
+                        self.pending_height = None
+                        continue
+                    self.scene=scene
 
     def loaded(self,data):
         self.data=data
@@ -354,10 +364,20 @@ class Console:
             raise ValueError("任务或标定状态已改变，请重新打开设置。")
         if load_offsets(self.directory) != self.offsets:
             raise ValueError("偏移设置已在外部变化，请关闭设置并重新读取。")
+        if not isinstance(offsets, Corrections):
+            offsets = Corrections(offsets, self.offsets.camera_height_mm)
         save_offsets(self.directory, offsets)
         self.cancel_precheck(clear=True)
+        height_changed = offsets.camera_height_mm != self.offsets.camera_height_mm
         self.offsets = offsets
         self.ready.set(False)
+        if height_changed:
+            with self.scene_lock:
+                self.pending_height = offsets.camera_height_mm
+                self.scene = self.shown = None
+            if self.warning.startswith("自动预检"):
+                self.warning = ""
+            self.draw()
         self.show_heights()
         self.state.config(text="抓取偏移已保存，下次抓球使用新设置。",fg=GREEN)
         self.controls()

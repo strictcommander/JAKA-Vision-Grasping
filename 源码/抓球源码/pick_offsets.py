@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from types import MappingProxyType
 
+from ball_vision import CAMERA_HEIGHT_MM, check_camera_height
 from heights import BALLS
 
 
@@ -46,7 +47,35 @@ class Offset:
         return self.right_mm[cell-1]
 
 
-DEFAULTS = MappingProxyType({
+@dataclass(frozen=True, eq=False)
+class Corrections(Mapping):
+    """保留按球名查偏移的接口，摄像头高度由三种球共用。"""
+    by_ball: Mapping
+    camera_height_mm: float = CAMERA_HEIGHT_MM
+
+    def __post_init__(self):
+        if (not isinstance(self.by_ball, Mapping) or self.by_ball.keys() != BALLS.keys()
+                or any(type(item) is not Offset for item in self.by_ball.values())):
+            raise ValueError("请提供三种球的完整偏移设置。")
+        object.__setattr__(self, "by_ball", MappingProxyType(dict(self.by_ball)))
+        object.__setattr__(self, "camera_height_mm", check_camera_height(self.camera_height_mm))
+
+    def __getitem__(self, name):
+        return self.by_ball[name]
+
+    def __iter__(self):
+        return iter(self.by_ball)
+
+    def __len__(self):
+        return len(self.by_ball)
+
+    def __eq__(self, other):
+        if isinstance(other, Corrections):
+            return self.camera_height_mm == other.camera_height_mm and self.by_ball == other.by_ball
+        return self.camera_height_mm == CAMERA_HEIGHT_MM and self.by_ball == other
+
+
+DEFAULTS = Corrections({
     "baseball": Offset((10., 10., 20.) * 3, 5.),
     "tennis": Offset((5.,) * 9, 5.),
     "pingpong": Offset((5.,) * 9, 0.),
@@ -69,19 +98,23 @@ def load_offsets(root):
         return DEFAULTS
     try:
         data = json.loads(raw)
-        if not isinstance(data, dict) or set(data) != set(BALLS):
+        if not isinstance(data, dict):
+            raise ValueError("设置格式有误。")
+        # 旧文件仅含三组偏移，原程序使用固定的 530 mm。读取时不改写原文件。
+        height = data.pop("camera_height_mm", CAMERA_HEIGHT_MM)
+        if set(data) != set(BALLS):
             raise ValueError("缺少三球偏移或存在未知球种。")
-        return MappingProxyType({name: _decode(data[name]) for name in BALLS})
+        return Corrections({name: _decode(data[name]) for name in BALLS}, height)
     except (ValueError, TypeError, OverflowError) as exc:
         raise ValueError(f"{FILENAME} 格式或数值有误，请核对后重新读取。") from exc
 
 
 def save_offsets(root, offsets):
     path = Path(root) / FILENAME
-    if (not isinstance(offsets, Mapping) or offsets.keys() != BALLS.keys()
-            or any(type(item) is not Offset for item in offsets.values())):
-        raise ValueError("请提供三种球的完整偏移设置。")
+    if not isinstance(offsets, Corrections):
+        offsets = Corrections(offsets)
     data = {name: asdict(offsets[name]) for name in BALLS}
+    data["camera_height_mm"] = offsets.camera_height_mm
     # 同目录写完再替换，保存失败时原设置仍可读取。
     temp = NamedTemporaryFile(dir=path.parent, prefix=".抓球偏移-", delete=False,
                               mode="w", encoding="utf-8")

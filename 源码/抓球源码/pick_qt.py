@@ -10,10 +10,10 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from pathlib import Path
 from queue import SimpleQueue
+import re
 import sys
-from threading import Event
+from threading import Event, Lock
 from time import monotonic
-from types import MappingProxyType
 
 from PySide6.QtCore import QObject, QEvent, QTimer, Qt, Signal, Slot, Property, QUrl, QRectF, QPointF
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QImage, QPainter, QPen, QPainterPath, QPolygonF
@@ -24,6 +24,8 @@ import PySide6.QtSvg
 
 import pick_app as original
 import pick_settings as ps
+from ball_vision import check_camera_height
+from pick_offsets import Corrections
 
 QML = Path(__file__).resolve().parent / "qml"
 ICON = QML / "picker.ico"
@@ -176,6 +178,7 @@ class Console(original.Console):
         self.io_pool = ThreadPoolExecutor(max_workers=2,thread_name_prefix="待机")
         self.connection = original.ArmConnection()
         self.events = SimpleQueue()
+        self.scene_lock = Lock()
         self.data = self.scene = self.shown = self.job = self.stream = None
         self.stopping = self.closing = self.open_cal = self.recording = self.failed = False
         self.cancel,self.halt,self.prep_cancel = Event(),Event(),Event()
@@ -367,6 +370,8 @@ class Dashboard(QObject):
         c.ready.set(False)
         c.controls()
         self.draft = {key:self.numbers(item) for key,item in c.offsets.items()}
+        settings = c.offsets if isinstance(c.offsets, Corrections) else Corrections(c.offsets)
+        self.camera_text = f"{settings.camera_height_mm:.1f}".removesuffix(".0")
         self.selected = "baseball"
         self.preview()
 
@@ -380,6 +385,11 @@ class Dashboard(QObject):
         self.draft[self.selected][index] = value
         self.preview()
 
+    @Slot(str)
+    def cameraHeight(self, value):
+        self.camera_text = value
+        self.preview()
+
     @Slot()
     def resetOffsets(self):
         self.draft[self.selected] = self.numbers(original.DEFAULTS[self.selected])
@@ -387,6 +397,12 @@ class Dashboard(QObject):
 
     def preview(self):
         items,error = {},""
+        try:
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]?)?", self.camera_text.strip()):
+                raise ValueError("摄像头高度需填毫米数，最多一位小数。")
+            height = check_camera_height(float(self.camera_text))
+        except ValueError as exc:
+            error = str(exc)
         for key,fields in self.draft.items():
             try:
                 values = [float(text) for text in fields]
@@ -403,9 +419,10 @@ class Dashboard(QObject):
         key = self.selected
         z = f"{original.pick_z(self.console.data[2],key,items):.3f} mm" if key in items else "—"
         self._editor = dict(active=True,key=key,fields=list(self.draft[key]),z=z,error=error,
-                            limits=f"水平 ±{original.MAX_RIGHT} mm，高度 ±{original.MAX_DOWN} mm")
+                            cameraHeight=self.camera_text,
+                            limits=f"水平 ±{original.MAX_RIGHT} mm，高度下调 ±{original.MAX_DOWN} mm")
         self.editorChanged.emit()
-        return None if error else MappingProxyType(items)
+        return None if error else Corrections(items, height)
 
     @Slot()
     def commit(self):
@@ -417,7 +434,7 @@ class Dashboard(QObject):
         except (OSError,ValueError) as exc:
             Dialogs.showerror("设置未保存",str(exc),parent=self)
             return
-        self.console.state.config(text="设置已保存，下次抓球时生效。")
+        self.console.state.config(text="设置已保存并应用。")
         self.cancelEditor()
         self.publish()
 
