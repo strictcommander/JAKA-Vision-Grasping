@@ -54,12 +54,6 @@ Plate {
             font.pixelSize:13; color:side.dataView.prep_note.fg
             text:side.dataView.prep_note.text
         }
-        Type {
-            objectName:"motionWarning"
-            width:parent.width; wrapMode:Text.Wrap
-            font.pixelSize:13; color:"#8b4c08"
-            text:"三指未全部确认时也保持手势回位再松手，途中可能掉球。手动停止或故障时不自动回位。"
-        }
         Rectangle {
             id:confirm
             objectName:"arm_check"; width:parent.width; height:58; radius:17

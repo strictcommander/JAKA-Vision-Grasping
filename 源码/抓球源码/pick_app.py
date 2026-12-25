@@ -192,8 +192,6 @@ class Console:
         self.arm_check = check(safety,p,"已确认空手、现场无人靠近\n已清空路径、下降区和放球点",
                                self.ready,self.controls,safety=True)
         self.arm_check.pack(fill="x",padx=p(12),pady=p(5))
-        self.label(card,"三指未全部确认时也保持手势回位再松手，途中可能掉球。手动停止或故障时不自动回位。",13,GOLD,wraplength=p(355)).pack(
-            fill="x",pady=(p(5),0))
 
         def fit_detail(event):
             size = 12 if event.width < p(220) else 13

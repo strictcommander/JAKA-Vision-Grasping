@@ -108,10 +108,6 @@ class WindowTest(unittest.TestCase):
     def test_ready_label_and_toggle(self):
         label = self.item("readyLabel")
         self.assertTrue(label.isVisible())
-        warning = self.item("motionWarning")
-        self.assertTrue(warning.isVisible())
-        self.assertEqual(warning.property("text"),
-                         "三指未全部确认时也保持手势回位再松手，途中可能掉球。手动停止或故障时不自动回位。")
         self.assertFalse(self.c.ready.get())
         for checked in (True,False):
             self.assertEqual(label.property("text"),"我准备好了！")
