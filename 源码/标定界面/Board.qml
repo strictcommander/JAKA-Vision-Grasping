@@ -11,7 +11,7 @@ Shell {
         x:21; y:15; height:48; width:parent.width-42
         Segment {
             anchors.verticalCenter:parent.verticalCenter
-            width:430; height:44; dark:true
+            width:450; height:46; steps:true
             options:["tab0","tab1","tab2"]; selected:win.d.page
         }
         Row {
