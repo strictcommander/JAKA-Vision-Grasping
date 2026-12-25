@@ -119,7 +119,6 @@ Item {
                                 width:parent.width*Math.min(1,Number(page.r.metrics[3].value)/Number(page.r.limit))
                             }
                         }
-                        Details {width:parent.width; details:page.r.reference}
                     }
                 }
             }

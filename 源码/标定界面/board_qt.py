@@ -42,8 +42,10 @@ class Board(integrated.IntegratedApp):
             setattr(self, key, root.field(key, text))
             root.actions[key] = fn
         for key in ("board_state", "board_details", "board_message", "source_name", "readout",
-                    "hint", "detail", "title", "progress", "meta", "guide", "xy"):
+                    "hint", "detail", "title", "progress", "guide", "xy"):
             setattr(self, key, root.field(key))
+        # 原控制器刷新时仍写入此字段，不再将它传给界面。
+        self.meta = ui.Field()
         self.overlay = ui.Field()
         self.overlay.set(True)
         self.rows = []
@@ -170,9 +172,8 @@ class Board(integrated.IntegratedApp):
         self.review = dict(ready=True, title="联合标定超限，已人工确认" if confirmed else "联合标定通过",
                            saved=saved, confirmed=confirmed, warning=bool(confirmed or warned),
                            verdict=verdict, limit=f"{joint.ERROR_MM:.1f}", metrics=metrics, rows=rows,
-                           coords=coords, reference=f"工具 {r['current_tool_id']}  ·  用户坐标系 {r['current_user_id']}",
-                           scope=f"对点范围约 {width:.0f} × {height:.0f} mm    ·    三指中心高度差 {r['z_span_mm']:.3f} mm"
-                                 "    ·    以中心点手腕姿态为准，尚未验证实际抓球精度")
+                           coords=coords,
+                           scope=f"对点范围约 {width:.0f} × {height:.0f} mm    ·    三指中心高度差 {r['z_span_mm']:.3f} mm")
 
 
 def main():

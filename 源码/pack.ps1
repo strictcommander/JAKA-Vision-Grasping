@@ -48,10 +48,10 @@ $options = @('--onefile', '--windowed', '--noupx', '--name', $name, '--icon', $i
              '--paths', $table, '--paths', $joint, '--paths', $integrated)
 if ($Target -eq 'joint') { $options += @('--add-data', "${icon}:.") }
 if ($Target -in 'table', 'integrated') {
-    $pages = @('Action.qml','Tool.qml','Metric.qml','Monitor.qml','Segment.qml','Shell.qml','GridSwitch.qml','Details.qml')
+    $pages = @('Action.qml','Tool.qml','Metric.qml','Monitor.qml','Segment.qml','Shell.qml','GridSwitch.qml')
     $assets = @('Glass.qml','Mark.qml','Pill.qml','Plate.qml','Type.qml','glass.frag.qsb')
     if ($Target -eq 'table') {
-        $pages += @('Table.qml','table.ico')
+        $pages += @('Table.qml','Details.qml','table.ico')
         $assets += @('baseball.svg','tennis.svg','pingpong.svg')
     } else {
         $pages += @('Board.qml','Review.qml','board.ico')

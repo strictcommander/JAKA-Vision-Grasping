@@ -191,8 +191,7 @@ Shell {
                         anchors {left:parent.left; right:parent.right; bottom:parent.bottom}
                         spacing:7
                         Rectangle {width:parent.width; height:1; color:"#2214355e"}
-                        Details {width:parent.width; details:win.d.meta.text}
-                        G.Type {text:"三指中心高度差 ≤ "+win.d.zLimit+" mm    ·    允许不同朝向"; font.pixelSize:13; color:"#455c78"}
+                        G.Type {text:"三指中心高度差 ≤ "+win.d.zLimit+" mm"; font.pixelSize:13; color:"#455c78"}
                     }
                 }
             }
