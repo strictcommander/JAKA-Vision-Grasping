@@ -66,8 +66,8 @@ Item {
         source:texture
         x: slider.centerX-width/2
         y: (slider.height-height)/2
-        width: 32+slider.pressed*14+slider.hover*1.8
-        height: 20+slider.pressed*9+slider.hover*1.2
+        width: 32+slider.pressed*4+slider.hover*1.8
+        height: 20+slider.pressed*2.5+slider.hover*1.2
         radius:height/2
         coating: slider.enabled ? Qt.rgba(1,1,1,Math.min(1,.966-.85*slider.pressed)) : "#f0e1e8f0"
         contact: Qt.point((mouse.mouseX-x)/width,(mouse.mouseY-y)/height)
