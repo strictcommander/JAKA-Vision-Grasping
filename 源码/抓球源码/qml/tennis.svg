@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120">
+  <defs>
+    <radialGradient id="shadow">
+      <stop stop-color="#4e6b29" stop-opacity=".34"/>
+      <stop offset=".55" stop-color="#5b7434" stop-opacity=".14"/>
+      <stop offset="1" stop-color="#728943" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="felt" gradientUnits="userSpaceOnUse" cx="39" cy="27" r="87">
+      <stop stop-color="#faffb7"/>
+      <stop offset=".26" stop-color="#e9fb69"/>
+      <stop offset=".56" stop-color="#cbe832"/>
+      <stop offset=".76" stop-color="#a5ce1b"/>
+      <stop offset=".92" stop-color="#7aaa11"/>
+      <stop offset="1" stop-color="#b1d636"/>
+    </radialGradient>
+    <linearGradient id="wool" gradientUnits="userSpaceOnUse" x1="45" y1="22" x2="76" y2="105">
+      <stop stop-color="#ffffff"/>
+      <stop offset=".54" stop-color="#fffff3"/>
+      <stop offset="1" stop-color="#e3ecbb"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="61" cy="105" rx="43" ry="12" fill="url(#shadow)"/>
+  <circle cx="60" cy="56" r="51" fill="url(#felt)"/>
+  <g transform="rotate(-19 60 56)">
+    <path d="M12 39 C37 48 55 31 50 6 M60 5 C68 40 40 60 9.5 48 M108 73 C83 64 65 81 70 106 M60 107 C52 72 80 52 110.5 64" fill="none" stroke="#688a0f" stroke-opacity=".32" stroke-width="2.4"/>
+    <path d="M11.7 39.7 C37 49 56 31 51.4 5.8 Q55.2 5 59.7 5 C66 39 40 58 9.8 47.4 Q10.4 43.3 11.7 39.7 Z
+             M108.3 72.3 C83 63 64 81 68.6 106.2 Q64.8 107 60.3 107 C54 73 80 54 110.2 64.6 Q109.6 68.7 108.3 72.3 Z" fill="url(#wool)"/>
+  </g>
+</svg>

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120">
+  <defs>
+    <radialGradient id="shadow">
+      <stop stop-color="#98511e" stop-opacity=".35"/>
+      <stop offset=".55" stop-color="#aa6031" stop-opacity=".14"/>
+      <stop offset="1" stop-color="#ae6736" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="shell" gradientUnits="userSpaceOnUse" cx="38" cy="27" r="87">
+      <stop stop-color="#ffdc8a"/>
+      <stop offset=".29" stop-color="#ffc052"/>
+      <stop offset=".56" stop-color="#ff9825"/>
+      <stop offset=".77" stop-color="#ff7110"/>
+      <stop offset=".92" stop-color="#eb5305"/>
+      <stop offset="1" stop-color="#ff8d31"/>
+    </radialGradient>
+    <radialGradient id="light">
+      <stop stop-color="#fff9ee" stop-opacity=".72"/>
+      <stop offset=".49" stop-color="#fff6dd" stop-opacity=".39"/>
+      <stop offset="1" stop-color="#fff4d2" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bounce">
+      <stop offset=".85" stop-color="#fff1c6" stop-opacity="0"/>
+      <stop offset="1" stop-color="#ffedb9" stop-opacity=".29"/>
+    </radialGradient>
+  </defs>
+  <ellipse cx="61" cy="105" rx="43" ry="12" fill="url(#shadow)"/>
+  <circle cx="60" cy="56" r="51" fill="url(#shell)"/>
+  <circle cx="60" cy="56" r="51" fill="url(#bounce)"/>
+  <ellipse cx="37" cy="28" rx="20" ry="12" transform="rotate(-37 37 28)" fill="url(#light)"/>
+</svg>

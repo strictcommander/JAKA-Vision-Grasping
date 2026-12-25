@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="blue" x1="60" y1="4" x2="160" y2="253" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#4ddfff"/>
+      <stop offset=".4" stop-color="#1388ff"/>
+      <stop offset=".78" stop-color="#134fe3"/>
+      <stop offset="1" stop-color="#2229a1"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="52" y1="2" x2="200" y2="254" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ebffff"/>
+      <stop offset=".48" stop-color="#64afff"/>
+      <stop offset=".78" stop-color="#396cff"/>
+      <stop offset="1" stop-color="#98caff"/>
+    </linearGradient>
+    <linearGradient id="arm" x1="128" y1="62" x2="128" y2="195" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#e4f3ff"/>
+      <stop offset=".44" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#c0e4ff"/>
+    </linearGradient>
+    <linearGradient id="cap" x1="128" y1="35" x2="128" y2="87" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff"/>
+      <stop offset=".57" stop-color="#f5fdff"/>
+      <stop offset="1" stop-color="#b2d9ff"/>
+    </linearGradient>
+    <radialGradient id="ball" gradientUnits="userSpaceOnUse" cx="111" cy="130" r="70" fx="110" fy="124">
+      <stop stop-color="#fff8be"/>
+      <stop offset=".28" stop-color="#ffdb57"/>
+      <stop offset=".58" stop-color="#ff9b17"/>
+      <stop offset=".88" stop-color="#ff5b0c"/>
+      <stop offset="1" stop-color="#ff9254"/>
+    </radialGradient>
+    <radialGradient id="shadow">
+      <stop stop-color="#00156a" stop-opacity=".8"/>
+      <stop offset="1" stop-color="#092187" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <path fill="url(#blue)" stroke="url(#edge)" stroke-width="4" d="M92 4H164C193 4 214 6 231 23S252 63 252 92V164C252 193 248 216 231 233S193 252 164 252H92C63 252 42 250 25 233S4 193 4 164V92C4 63 8 40 25 23S63 4 92 4Z"/>
+  <ellipse fill="url(#shadow)" cx="128" cy="188" rx="94" ry="51"/>
+  <path d="M106 68L59 113Q46 125 53 142L71 180M150 68L197 113Q210 125 203 142L185 180" stroke="#062d9a" stroke-opacity=".46" stroke-linecap="round" stroke-width="31" fill="none" transform="translate(0 6)"/>
+  <path d="M106 68L59 113Q46 125 53 142L71 180M150 68L197 113Q210 125 203 142L185 180" stroke="url(#arm)" stroke-linecap="round" stroke-width="30" fill="none"/>
+  <rect x="81" y="39" width="94" height="50" rx="22" fill="#1561c9" fill-opacity=".46"/>
+  <rect x="81" y="34" width="94" height="49" rx="21" fill="url(#cap)" stroke="#fff" stroke-width="2"/>
+  <rect x="109" y="52" width="38" height="12" rx="6" fill="#126beb"/>
+  <circle cx="128" cy="155" r="46" fill="url(#ball)" stroke="#ffdc83" stroke-width="1.5"/>
+</svg>

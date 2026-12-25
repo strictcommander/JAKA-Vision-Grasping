@@ -1,0 +1,30 @@
+{
+  "frames": 11,
+  "split": "test",
+  "confidence": 0.7,
+  "iou_threshold": 0.5,
+  "model": "balls.onnx",
+  "counts": {
+    "tp": 33,
+    "fp": 0,
+    "fn": 0
+  },
+  "by_class": [
+    {
+      "tp": 11,
+      "fp": 0,
+      "fn": 0
+    },
+    {
+      "tp": 11,
+      "fp": 0,
+      "fn": 0
+    },
+    {
+      "tp": 11,
+      "fp": 0,
+      "fn": 0
+    }
+  ],
+  "matched_mean_iou": 0.9438173056579331
+}

@@ -1,0 +1,5 @@
+numpy==2.5.5
+opencv-python==5.1.0.95
+Pillow==13.0.0
+onnxruntime==1.23.2
+PySide6-Essentials==6.8.3
