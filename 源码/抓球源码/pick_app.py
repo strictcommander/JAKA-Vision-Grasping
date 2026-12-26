@@ -806,6 +806,7 @@ class Console:
             self.prep_note.config(text="本轮自动抓取中  ·  Esc 停止",fg=BLUE)
             task.deadline = self.auto_deadline = deadline
             self.job=self.pool.submit(task.automatic,self.routes,pending)
+            self.routes = {}
         else:
             self.job=(self.pool.submit(task.pick,key,selected) if key else self.pool.submit(task.home_only))
         Thread(target=self.watch,args=(self.job,self.cancel,self.active_log),daemon=True).start()
@@ -944,7 +945,8 @@ class Console:
             self.active_log=None
             self.attempted=None
             if self.checked_speeds is not None:
-                self.prep_note.config(text="全部路线已就绪  ·  可点击自动抓取",fg=GREEN)
+                note = "邻球过近，放球后重算  ·  可点击自动抓取" if self.routes.recheck_after_release else "全部路线已就绪  ·  可点击自动抓取"
+                self.prep_note.config(text=note,fg=GREEN)
             else:
                 self.prep_note.config(text="等待球位稳定",fg=MUTED)
             if not self.checking and self.standby and not self.closing and not self.stopping and not self.failed:

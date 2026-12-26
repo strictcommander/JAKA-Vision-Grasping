@@ -21,6 +21,9 @@ HAND_LENGTH = PALM_HEIGHT + FINGER_LENGTH
 TRAVEL_RESERVE = 2. * FEEDBACK_MM
 SWEEP_STEP = radians(4.)
 BIG_BALL_GAP = 5.
+# 仅用于自动抓取时低处的指部和持球投影。规划还须先扣除原有运动余量。
+CONTACT_MM = 5.
+PLANNED_OVERLAP_MM = CONTACT_MM - TRAVEL_RESERVE
 
 
 def tip_limit(name, offsets):
@@ -110,7 +113,7 @@ def _overlap(left,right,center,radius):
 
 
 class GraspSpace:
-    def __init__(self, session, name, target, balls, grasp_xy, z, offsets):
+    def __init__(self, session, name, target, balls, grasp_xy, z, offsets, *, allow_contact=False):
         t = session.result
         self.offset = np.asarray(t["tcp_to_center_tool_mm"], dtype=float)
         reference = (_rotation(t["reference_pose"][3:]) @ self.offset)[:2]
@@ -132,6 +135,11 @@ class GraspSpace:
         self.margin = MAX_DRIFT_MM + TRAVEL_RESERVE + self.angle_error + max(t["max_mm"], t["check_mm"])
         self.neighbors = []
         self.obstacles = [(np.asarray(target.arm_xy)+reference, DIAMETER[name], True)]
+        self.contact_indices = set()
+        self.lift_gap = float("inf")
+        # 只对明确识别的格内邻球使用。横移和手掌仍按完整外廓检查。
+        can_touch = (allow_contact and self.fingers and self.table is not None
+                     and target.inside and target.stable)
         shift = np.asarray(target.arm_xy) - grasp_xy
         for key, other in balls.items():
             if key == name:
@@ -141,12 +149,17 @@ class GraspSpace:
                 raise Blocked(f"{BALLS[key]}位置不稳定，无法核对指尖间隙。")
             x, y = map(float, xy-self.center)
             radius = DIAMETER[key]/2
+            touch = bool(can_touch and other.inside)
+            if touch:
+                self.contact_indices.add(len(self.obstacles))
             # 抓起的球可能位于识别球心与已补偿的三指中心之间，检查整段。
-            if _distance(x, y, *shift) <= radius + DIAMETER[name]/2 + MAX_DRIFT_MM:
+            gap = _distance(x,y,*shift) - radius - DIAMETER[name]/2
+            self.lift_gap = min(self.lift_gap,gap)
+            if gap <= (-PLANNED_OVERLAP_MM if touch else MAX_DRIFT_MM):
                 raise Blocked(f"提起{BALLS[name]}时可能碰到{BALLS[key]}，两球间隙不足。")
             self.obstacles.append((xy, DIAMETER[key], False))
             if hypot(x,y) <= HAND_RADIUS + radius + self.margin + FINGER_LENGTH*sin(radians(MAX_PICK_TILT)):
-                self.neighbors.append((x, y, radius))
+                self.neighbors.append((x, y, radius, touch))
 
     def allowed_tilt(self, angle):
         # 实测离桌余量不足时不通过降低抓取点或抬高球心来凑倾角。
@@ -164,31 +177,48 @@ class GraspSpace:
         """返回最小间隙。固定姿态竖直移动，水平投影覆盖下降、收紧和提起的全过程。"""
         return self._hand_gap(r, self.neighbors, self.gap, self.margin)
 
+    def contact_gap(self, r):
+        """比较候选时同时考虑指部与提球的最小间隙，负数表示投影重叠。"""
+        return min(self.lift_gap, self.clearance(r) - PLANNED_OVERLAP_MM)
+
+    def _finger_margin(self, margin, touch):
+        # 只替换静态邻球余量，仍计入实测两帧间的平移和转动。
+        return margin - (self.margin + PLANNED_OVERLAP_MM) if touch else margin
+
     def _hand_gap(self, r, neighbors, gap, margin):
         if not neighbors:
             return float("inf")
         tilt = hypot(r[0,2], r[1,2])
         # 将从张开位置到中心的整条线段加厚，包含指截面、指根和倾斜引起的水平位移。
         extent = FINGER_LENGTH*tilt
-        fingers = [(r[0,0]*a+r[0,1]*b, r[1,0]*a+r[1,1]*b, rad+extent)
+        fingers = [(r[0,0]*a+r[0,1]*b, r[1,0]*a+r[1,1]*b, rad)
                    for a,b,rad in self.fingers]
         palm_low = gap - FINGER_LENGTH*r[2,2] - PALM_RADIUS*tilt
         best = float("inf")
-        for x,y,radius in neighbors:
+        for x,y,radius,touch in neighbors:
             if palm_low <= 2*radius + margin:
-                best = min(best, hypot(x,y)-PALM_RADIUS-HAND_LENGTH*tilt-radius)
+                best = min(best, hypot(x,y)-PALM_RADIUS-HAND_LENGTH*tilt-radius-margin)
             if fingers:
+                reserve = self._finger_margin(margin,touch)
+                reach = extent
+                if touch and r[2,2] < 0.:
+                    # 与斜降预检一致，球顶以上的指段不可能触球。球顶仍加完整误差余量。
+                    height = 2.*radius + margin - gap + HAND_RADIUS*tilt
+                    if height < 0.:
+                        continue
+                    reach = min(extent, height * tilt / -r[2,2])
                 for dx,dy,rad in fingers:
-                    best = min(best, _distance(x,y,dx,dy)-rad-radius)
+                    best = min(best, _distance(x,y,dx,dy)-(rad+reach)-radius-reserve)
             else:
-                best = min(best, hypot(x,y)-HAND_RADIUS-extent-radius)
-        return best-margin
+                best = min(best, hypot(x,y)-HAND_RADIUS-extent-radius-margin)
+        return best
 
     def check_feedback(self, a, b, drift, *, vertical, lifting, crossing=False, continuous=False):
         """连续横移逐帧核对手部净空，其他动作在越出预留范围时复核。"""
         # 原有升降与横移的偏差界线只决定何时启用实测几何复核，不能据此停车。
         # 转腕会改变指尖位置，即使工具点没有侧偏也要按两次实测角度核对整段扫掠。
-        if not (continuous or crossing) and drift <= (FEEDBACK_MM + POS_TOL if vertical else TRAVEL_RESERVE):
+        if not (continuous or crossing or (vertical and self.contact_indices)) and drift <= (
+                FEEDBACK_MM + POS_TOL if vertical else TRAVEL_RESERVE):
             return
         if not vertical:
             if not self._travel_sweep(a, b, reserve=0.):
@@ -204,16 +234,16 @@ class GraspSpace:
         center[:2] += (np.asarray(b[:2])-a[:2])/2.
         margin = self.margin - TRAVEL_RESERVE + dist(a[:2], b[:2])/2. + swing
         gap = self.gap + center[2] + self.offset[2] - self.z - max(0., a[2]-b[2]) - swing
-        neighbors = [(xy[0]-center[0],xy[1]-center[1],diameter/2.)
-                     for xy,diameter,own in self.obstacles if not own]
+        neighbors = [(xy[0]-center[0],xy[1]-center[1],diameter/2.,i in self.contact_indices)
+                     for i,(xy,diameter,own) in enumerate(self.obstacles) if not own]
         if self._hand_gap(r, neighbors, gap, margin) <= 0.:
             raise RuntimeError("实测升降时手指或手掌与邻球的间隙不足。")
         if lifting:
             # 抓稳与否都按可能持球检查，球心可在视觉中心和补偿后的中心之间。
             target, diameter, _ = self.obstacles[0]
             shift = target - self.center
-            if any(_distance(x,y,*shift) <= radius + diameter/2. + margin
-                   for x,y,radius in neighbors):
+            if any(_distance(x,y,*shift) <= radius + diameter/2. + self._finger_margin(margin,touch)
+                   for x,y,radius,touch in neighbors):
                 raise RuntimeError("实测提起时所持球与邻球的间隙不足。")
 
     def approach_rise(self, tilt):
@@ -237,7 +267,7 @@ class GraspSpace:
         if not self.neighbors:
             return True
         palm = self.gap + FINGER_LENGTH*cos(angle) - PALM_RADIUS*sin(angle) - sag
-        top = max(2*r for _,_,r in self.neighbors) + self.margin
+        top = max(2*r for _,_,r,_ in self.neighbors) + self.margin
         if palm <= top:
             shift = HAND_LENGTH*sin(angle)
         else:

@@ -9,7 +9,8 @@ from time import monotonic
 from types import MappingProxyType
 
 from arm_motion import Arm, Unreachable
-from pick_clearance import Blocked
+from geometry import _rotation
+from pick_clearance import Blocked, PLANNED_OVERLAP_MM
 from pick_score import ROUND_SECONDS, choose, drop_distance, estimate
 from ball_vision import MAX_GAP_S, MIN_FRAMES, MIN_SPAN_S
 from grip_motion import Gripper
@@ -63,13 +64,16 @@ class Route:
     plan: object
     path: object
     center_allowance: float = CENTER_TOLERANCE_MM
+    crowded: bool = False
+    gap: float = float("inf")
 
     @classmethod
-    def from_scene(cls, scene, name, plan, path, *, feedback=0.):
+    def from_scene(cls, scene, name, plan, path, *, feedback=0., crowded=False):
         budget = CENTER_TOLERANCE_MM - getattr(plan,"shift_mm",0.) - feedback
         if not -1.e-9 <= budget <= CENTER_TOLERANCE_MM:
             raise Blocked("抓取中心偏差已超出允许范围。")
-        return cls(name, scene_positions(scene), plan, path, max(0.,budget))
+        gap = plan.geometry.contact_gap(_rotation(plan.pick[3:])) if crowded else float("inf")
+        return cls(name, scene_positions(scene), plan, path, max(0.,budget), crowded, gap)
 
     @property
     def center(self):
@@ -80,8 +84,15 @@ class Route:
         return self.positions[self.name][0]
 
     def covers_scene(self, scene):
-        return (same_positions(self.positions, scene)
-                and dist(self.center,scene.balls[self.name].table_xy) <= self.center_allowance)
+        if not same_positions(self.positions,scene):
+            return False
+        drift = dist(self.center,scene.balls[self.name].table_xy)
+        if drift > self.center_allowance:
+            return False
+        # 两球可能相向移动。出发前不能因复用旧路线耗尽预留的运动余量。
+        return not self.crowded or all(
+            drift + dist(xy,scene.balls[k].table_xy) < self.gap + PLANNED_OVERLAP_MM
+            for k,(_,xy) in self.positions.items() if k != self.name)
 
 
 class BoardCheck:
@@ -122,6 +133,10 @@ class Forecast(dict):
         self.positions = scene_positions(scene)
         self.paths = {}
         self.failures = {}
+
+    @property
+    def recheck_after_release(self):
+        return any(route.crowded for route in self.paths.values())
 
     def compatible(self, arm, scene):
         # 只允许已经按该组合重新预检过的球消失，格外的障碍也要逐个核对。
@@ -250,6 +265,39 @@ class Automatic(Task):
             self.log.event("下一球预检结果",note)
         return book
 
+    def _crowded_route(self, checks, view, names, tried):
+        """常规路线全部失败后，比较各球经过完整往返预检的最佳指缝。"""
+        choices = []
+        for name in names:
+            self._check_time()
+            if self.progress is not None:
+                checks.done = 1 + self._ball_count - len(names)
+                checks.label = f"邻球过近 · {BALLS[name]} · {view.balls[name].cell} 格"
+                self._progress(checks.done,checks.label)
+            try:
+                target = visible(view,name,now=view.at,allow_contact=True)
+                steps = plan_route(checks,self.session,self.home,self.profiles,name,target,view,
+                                   speed=self.outbound_speed,return_speed=self.return_speed,
+                                   offsets=self.offsets,incremental=True,allow_contact=True)
+                for plan in steps:
+                    self._check_time()
+                    if plan is not None:
+                        break
+                else:
+                    raise RuntimeError("往返预检未给出结果。")
+            except (Blocked,Unreachable):
+                continue
+            item = Route.from_scene(view,name,plan,checks.path,crowded=True,
+                                    feedback=center_feedback_mm(self.session))
+            duration = estimate(plan,self.profiles[name],self.outbound_speed,self.return_speed,
+                                self.grip_speed,rate=checks.arm.speed_ratio)
+            choices.append(((name in tried,-item.gap,duration.release),duration.lift,item))
+        remaining = ROUND_SECONDS if self.deadline is None else self.deadline-monotonic()
+        possible = [choice for choice in choices if choice[1] <= remaining]
+        if choices:
+            # 没有足够时间时交给选序统一处理，绝不直接发令。
+            return min(possible or choices,key=lambda choice:choice[0])[2]
+
     def _forecast(self, arm, scene, previous, tried=()):
         speeds = self.outbound_speed,self.return_speed
         predicted = self._finish_ahead(scene)
@@ -284,6 +332,7 @@ class Automatic(Task):
             done.add(left)
             view = replace(scene,balls={k:b for k,b in scene.balls.items() if not b.inside or k in left})
             names = list(in_grid(view))
+            blocked = False
             # 已试过的球留到其余球确实不可抓时再考虑，避免漏抓后独占全轮。
             for retry in (False,True):
                 searches = {}
@@ -296,6 +345,7 @@ class Automatic(Task):
                         searches[name] = plan_route(checks,self.session,self.home,self.profiles,name,target,view,
                             speed=speeds[0],return_speed=speeds[1],offsets=self.offsets,incremental=True)
                     except (Blocked,Unreachable) as exc:
+                        blocked |= isinstance(exc,Blocked)
                         book.failures[left,name] = str(exc)
                 # 在同一控制器线程交替推进，成功时 take_route 已取走本球完整的预检队列。
                 while searches:
@@ -310,6 +360,7 @@ class Automatic(Task):
                             plan = next(steps)
                         except (Blocked,Unreachable) as exc:
                             del searches[name]
+                            blocked |= isinstance(exc,Blocked)
                             book.failures[left,name] = str(exc)
                             continue
                         if plan is None:
@@ -324,6 +375,14 @@ class Automatic(Task):
                             return book
                         if not self.first_only and self.deadline is None:
                             pending.append(left-{name})
+            if (blocked and len(names)>1 and all((left,n) in book.failures for n in names)
+                    and self.offsets.finger_yaw_deg is not None and self.offsets.tip_floor_mm is not None):
+                item = self._crowded_route(checks,view,names,tried)
+                if item is not None:
+                    del book.failures[left,item.name]
+                    book.paths[left,item.name] = item
+                    if left == initial:
+                        book[item.name] = item
             if self.deadline is not None or self.first_only:
                 break
         if not book and initial:
@@ -355,6 +414,8 @@ class Automatic(Task):
             if not order:
                 raise Blocked("在两分钟内未找到下一球的可执行路线。")
             removed = order[0]
+            if book.paths[frozenset(names),removed].crowded:
+                break
             view = replace(view,frame=None,balls={k:v for k,v in view.balls.items() if k!=removed})
             left = frozenset(in_grid(view))
             if book.compatible(arm,view) and any((left,n) in book.paths for n in left):
@@ -403,7 +464,8 @@ class Automatic(Task):
                 verify()
                 self._complete_order(arm,scene,book)
                 verify()
-                self._progress(len(names)+1,f"{len(names)} 颗球路线已核对，正在张手")
+                label = "邻球过近，放球后重算后续路线" if book.recheck_after_release else f"{len(names)} 颗球路线已核对"
+                self._progress(len(names)+1,f"{label}，正在张手")
                 self.report("正在张开三指，机械臂保持不动。")
                 self.standby.hand.prepare_open(self.stop)
                 self._progress(len(names)+2,"三指已张开，复核现场")
@@ -549,7 +611,7 @@ class Automatic(Task):
             if scene.at < since or scene.locked or scene.issues:
                 raise PendingFrame("等待回位后的球位。")
             if route.name in in_grid(scene):
-                return scene, visible(scene,route.name) if route.covers_scene(scene) else None
+                return scene, visible(scene,route.name,allow_contact=route.crowded) if route.covers_scene(scene) else None
             board(scene)
             return scene, None
         return self.inspect(acquire)
@@ -627,8 +689,15 @@ class Automatic(Task):
                         or not all(b.stable for b in latest.balls.values())
                         or monotonic()+cost.lift > self.deadline):
                     raise ChangedBeforeDeparture
-                self._departure_target = visible(latest,name)
+                self._departure_target = visible(latest,name,allow_contact=route.crowded)
                 _check_drop(self.session,self.home,latest.balls,name)
+                if route.crowded:
+                    self._finish_ahead()
+                    hand.service_prediction = None
+                    self.report(f"邻球过近，先抓{BALLS[name]}，放球后重新识别")
+                    if self.log is not None:
+                        self.log.event("邻球过近",f"先抓{BALLS[name]}，估计间隙 {route.gap:.2f} mm，放球后重算")
+                    return
                 self._tried = frozenset(tried)
                 self._start_ahead(pool,latest,name,book,arm)
                 if self.ahead is not None:
@@ -650,6 +719,12 @@ class Automatic(Task):
                 if self.log is not None:
                     self.log.event("未确认抓稳回位完成",str(result))
             released = True
+            if route.crowded:
+                # 包括未确认抓稳的回程。即使球位变动不足 2 mm，也不用旧路线和失败记录。
+                book = {}
+                self.report("已松手，重新识别球位并规划")
+                if self.log is not None:
+                    self.log.event("放球后重算","清除旧路线，等待松手后的连续稳定画面")
             # 必须用松手完成后的新帧，避免把放球过程中尚未移走的球当作下一轮现场。
             since = monotonic()
             if self.log is not None:

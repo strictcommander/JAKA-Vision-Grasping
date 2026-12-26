@@ -19,7 +19,7 @@ from heights import BALLS, CONTROLLER
 from heights import _receive
 from pick_offsets import DEFAULTS
 from pick_score import segment_seconds
-from pick_clearance import (Blocked, GraspSpace, HAND_RADIUS, TRAVEL_RESERVE, _sweep, _overlap,
+from pick_clearance import (Blocked, PLANNED_OVERLAP_MM, GraspSpace, HAND_RADIUS, TRAVEL_RESERVE, _sweep, _overlap,
                             inclined_rpy, tip_limit)
 from registration import write_new, stamp
 
@@ -186,7 +186,7 @@ def _fresh(scene, now=None):
         raise ValueError(scene.issues[0])
 
 
-def visible(scene, ball, *, now=None):
+def visible(scene, ball, *, now=None, allow_contact=False):
     _fresh(scene, now)
     target = scene.balls.get(ball)
     if not target or not target.stable:
@@ -199,7 +199,9 @@ def visible(scene, ball, *, now=None):
         if not other.stable:
             raise PendingFrame(f"{BALLS[name]}的位置仍在变化。")
         minimum = (DIAMETER[ball] + DIAMETER[name])/2
-        if dist(other.table_xy, target.table_xy) <= minimum:
+        if allow_contact and other.inside:
+            minimum -= PLANNED_OVERLAP_MM
+        if not dist(other.table_xy, target.table_xy) > minimum:
             raise Blocked(f"与{BALLS[name]}过近，球心间距需大于 {minimum:g} mm。")
     return target
 
@@ -403,12 +405,13 @@ def _returns(plan, raised, speed):
 
 
 def plan_route(arm, session, home, profiles, name, target, scene=None, *,
-               speed=MotionSpeed(), return_speed=None, offsets=DEFAULTS, incremental=False):
+               speed=MotionSpeed(), return_speed=None, offsets=DEFAULTS, incremental=False,
+               allow_contact=False):
     """手动一次求解，自动交替推进各球。只有整条往返预检通过后才产出计划。"""
     if arm is None:
         raise ValueError("执行路线必须由机械臂完成预检。")
     steps = _route_steps(arm,session,home,profiles,name,target,scene,
-                         speed=speed,return_speed=return_speed,offsets=offsets)
+                         speed=speed,return_speed=return_speed,offsets=offsets,allow_contact=allow_contact)
     if incremental:
         return steps
     return next(plan for plan in steps if plan is not None)
@@ -442,13 +445,14 @@ class _RouteChecks:
 
 
 def _route_steps(arm, session, home, profiles, name, target, scene=None, *,
-                 speed, return_speed, offsets):
+                 speed, return_speed, offsets, allow_contact=False):
     """先检查标定中心。未找到可行路线时才允许水平微调。"""
     grasp_xy = pick_xy(session,target,name,offsets)
     preview = _plan_at(session,home,profiles,name,grasp_xy,None,offsets)
     balls = scene.balls if scene is not None else {}
     _check_drop(session,home,balls,name)
-    space = GraspSpace(session,name,target,balls,grasp_xy,preview.pick[2],offsets)
+    space = GraspSpace(session,name,target,balls,grasp_xy,preview.pick[2],offsets,
+                       allow_contact=allow_contact)
     raised = preview.via[-1] if preview.via else preview.home
     if not space.travel_clear((raised,),lift_from=preview.home):
         raise Blocked("初始位或原地升降时，手指与台面或球的间隙不足。")
@@ -486,7 +490,8 @@ def _route_steps(arm, session, home, profiles, name, target, scene=None, *,
                 xy = grasp_xy + distance*np.array((cos(angle),sin(angle)))
                 try:
                     candidate = _plan_at(session,home,profiles,name,xy,None,offsets)
-                    area = GraspSpace(session,name,target,balls,xy,candidate.pick[2],offsets)
+                    area = GraspSpace(session,name,target,balls,xy,candidate.pick[2],offsets,
+                                      allow_contact=allow_contact)
                     shift = dist(space.center,area.center)
                     if not 0. < shift <= budget:
                         continue
@@ -537,7 +542,7 @@ def _center_steps(arm,session,profiles,name,target,grasp_xy,preview,space,
         # 低位大倾角起点还要给手腕留下转向余量，不能只试最接近初始位的一小段。
         if not options:
             return []
-        chosen = []
+        chosen = [options[0]] if space.contact_indices else []
         if pick_tilt_deg(origin[3:]) > MAX_PICK_TILT:
             for turn in (90.,120.,150.,60.):
                 chosen.append(min(options,key=lambda item:abs((item[1][2]-origin[5]-turn+180)%360-180)))
