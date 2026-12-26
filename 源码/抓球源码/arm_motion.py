@@ -127,15 +127,19 @@ class _PickGuard:
 
     def observe(self, pose, original, remaining):
         # 先记当前实测帧。即使本帧另有高度、姿态或关节异常，日志也包含峰值。
-        drift = _segment_distance(original.first, original.last, pose)
+        paired = isinstance(original, _ThroughPath)
+        drift = (original.distance(pose) if paired
+                 else _segment_distance(original.first, original.last, pose))
         if remaining is not original:
             drift = max(drift, _segment_distance(remaining.first, remaining.last, pose))
         if drift > FEEDBACK_MM:
             self.drift_count += 1
             self.peak_mm = max(self.peak_mm, drift)
         if self.geometry is not None:
+            crossing = paired and original.side(self.previous) <= 0. < original.side(pose)
             self.geometry.check_feedback(self.previous, pose, max(self.previous_mm, drift),
-                                         vertical=self.vertical, lifting=self.arrival_floor is not None)
+                                         vertical=self.vertical, lifting=self.arrival_floor is not None,
+                                         crossing=crossing)
         self.previous, self.previous_mm = pose, drift
 
     def check(self, pose, *, target=False):
@@ -392,6 +396,49 @@ class _PathCheck:
         return progress
 
 
+class _ThroughPath:
+    """连续通过一个高处转腕点。实际反馈仍逐段对照原有姿态和六轴预检。"""
+
+    rotating = False
+
+    def __init__(self, start, incoming, outgoing):
+        self.before = _PathCheck(start, incoming, picking=True)
+        self.after = _PathCheck(incoming[-1], outgoing, picking=True)
+        self.first, self.middle, self.last = start.pose, incoming[-1].pose, outgoing[-1].pose
+        # 中点平分面的正方向同时沿两条线前进；即使反馈恰好跳过中点也能切段。
+        self.normal = tuple(u/self.before.length + v/self.after.length
+                            for u,v in zip(self.before.direction,self.after.direction))
+        self.active = self.before
+        self.best = 0.
+
+    def distance(self, pose):
+        return min(_segment_distance(self.first,self.middle,pose),
+                   _segment_distance(self.middle,self.last,pose))
+
+    def side(self, pose):
+        return sum((x-y)*n for x,y,n in zip(pose,self.middle,self.normal))
+
+    def _progress(self, pose):
+        return self.before._progress(pose) * self.before.length / self.before.size
+
+    @property
+    def pending_at(self):
+        return self.active.pending_at
+
+    def check(self, point, *, moving_at=None, align=None):
+        if self.active is self.before and self.side(point.pose) > 0.:
+            # 切段时不能清空待复查状态、靠近限位的方向或上一次实测关节。
+            self.after.pending_at = self.before.pending_at
+            self.after.require_recovery = self.before.require_recovery
+            self.after.last_joints = self.before.last_joints
+            self.active = self.after
+        leg = self.active
+        local = leg.check(point, moving_at=moving_at, align=align)
+        offset = self.before.length if leg is self.after else 0.
+        self.best = max(self.best, offset + local * leg.length / leg.size)
+        return self.best
+
+
 class _Controller:
     def __init__(self, frame):
         ip = require_controller_ip()
@@ -452,7 +499,7 @@ class _Controller:
     def actual_tcp(self):
         return self._read("get_actual_tcp_position", _Vector).unpack(3)
 
-    def sample(self):
+    def sample(self, *, paired=False):
         self._status()
         if self._read("get_program_state", C.c_int).value or self._read("is_in_drag_mode", C.c_int).value:
             raise RuntimeError("机械臂有其他程序运行、暂停或处于拖动模式。")
@@ -467,8 +514,9 @@ class _Controller:
             raise RuntimeError("机械臂控制器已触发软限位。")
         if motion.paused or motion.isInEstop or motion.isInCollision:
             raise RuntimeError("机械臂暂停、急停或碰撞保护。")
-        if (motion.inpos not in (0, 1) or motion.queue_full or motion.queue not in (0, 1)
-                or motion.active_queue not in (0, 1)):
+        counts = (0, 1, 2) if paired else (0, 1)
+        if (motion.inpos not in (0, 1) or motion.queue_full or motion.err_add_line
+                or motion.queue not in counts or motion.active_queue not in counts):
             raise RuntimeError("机械臂运动队列异常。")
         self.tcp_since = monotonic()
         pose = self.actual_tcp()
@@ -508,11 +556,13 @@ class _Controller:
         self.watchdog = True
 
     def start(self, pose, speed, wrist=DEFAULT_WRIST, linear_accel=LINEAR_ACCELERATION,
-              wrist_accel=WRIST_ACCELERATION):
+              wrist_accel=WRIST_ACCELERATION, *, tol=0.):
+        if not 0. <= tol <= FEEDBACK_MM:
+            raise ValueError("连续横移的过渡容差无效。")
         self.prepare_motion()
-        # ABS=0，非阻塞，过渡半径 0。线速度、线加速度用 mm，角速度、角加速度用 rad。
+        # ABS=0，非阻塞。仅连续横移的第一条指令带过渡容差，结束点始终精确停稳。
         self._call("linear_move_extend_ori", C.byref(_Vector.pack(pose, 3)), 0, 0,
-                   speed, linear_accel, 0., None, radians(wrist), radians(wrist_accel))
+                   speed, linear_accel, tol, None, radians(wrist), radians(wrist_accel))
 
     def abort(self):
         self._call("motion_abort")
@@ -946,7 +996,8 @@ class Arm(_Kinematics):
 
     def _sample(self, *, paths=None):
         self._check()
-        point, idle, rate = self._driver.sample()
+        paired = paths is not None and isinstance(paths[0], _ThroughPath)
+        point, idle, rate = self._driver.sample(paired=True) if paired else self._driver.sample()
         self.speed_ratio = rate
         if paths is not None and self._pick:
             self._pick.observe(point.pose, *paths)
@@ -1150,9 +1201,51 @@ class Arm(_Kinematics):
         self._pick.check(later)
         return joint_pose, later
 
-    def _execute(self, parts, timing=None, *, outbound=False):
+    def _command(self, start, target, origin, outbound):
+        """连续横移的两段各按原始方向、位移和转角计算速度与超时。"""
+        mm, angle = _error(start.pose, target.pose)
+        dz = target.pose[2]-start.pose[2]
+        speed, wrist = self._speed.linear, self._speed.wrist
+        linear_accel, wrist_accel = self._speed.linear_accel, self._speed.wrist_accel
+        # 前往球上方的整段去程使用末端和转腕参数，暂停恢复后仍沿用该阶段。
+        # 到达悬停点后才切换到抓取下降参数。抬起、回程和单独回位保持原规则。
+        if dz and not outbound:
+            vertical = self._speed.up if dz > 0 else self._speed.down
+            vertical_accel = self._speed.up_accel if dz > 0 else self._speed.down_accel
+            # 按预检段判定纯升降，避免微小实测横向波动改变速度或加速度来源。
+            if (origin[:2] == target.pose[:2] and origin[3:] == target.pose[3:]
+                    and origin[2] != target.pose[2]):
+                speed, linear_accel = vertical, vertical_accel
+            else:
+                speed = min(speed, vertical*mm/abs(dz))
+                linear_accel = min(linear_accel, vertical_accel*mm/abs(dz))
+        # 单独回位若从限位附近退出，保留原有的低速限制。
+        if any(abs(q) > limit-JOINT_TOL for q,limit in zip(start.joints,MOTION_LIMITS)):
+            speed, wrist = min(speed, VERTICAL), min(wrist, DEFAULT_WRIST)
+            linear_accel = min(linear_accel, LINEAR_ACCELERATION)
+            wrist_accel = min(wrist_accel, WRIST_ACCELERATION)
+        if mm > POS_TOL and angle > ROT_TOL:
+            # 同步转腕时按整段的位移与转角比限幅。纯转腕直接使用姿态参数。
+            speed = min(speed, wrist*mm/angle)
+            linear_accel = min(linear_accel, wrist_accel*mm/angle)
+        # 短行程可能全程都在加减速，计时至少覆盖从静止加速再减速到零的时间。
+        budget = 2.*max(mm/speed, angle/wrist, sqrt(mm/linear_accel), sqrt(angle/wrist_accel))
+        return (speed, wrist, linear_accel, wrist_accel), budget
+
+    def _execute(self, parts, timing=None, *, outbound=False, incoming=None):
         target = parts[-1]
         _check_joints(target.joints, "运动目标", reserve=True)
+        if incoming is not None:
+            guard = self._pick
+            if (not guard or guard.vertical or guard.floor_mm is None or guard.arrival_floor is not None
+                    or guard.geometry is None or self._return_only):
+                raise ValueError("连续通过仅限完成净空预检的高处横移。")
+            mid = incoming[-1]
+            _check_joints(mid.joints, "转腕点", reserve=True)
+            guard.check(mid.pose, target=True)
+            tol = guard.geometry.blend_tolerance(self._at.pose,mid.pose,target.pose)
+            if not 0. < tol <= FEEDBACK_MM:
+                raise ValueError("高处转腕点没有足够的连续过渡间隙。")
         if self._pick:
             self._pick.check(target.pose, target=True)
         if timing and self._hand_pending.is_set():
@@ -1188,7 +1281,8 @@ class Arm(_Kinematics):
             timing.note = "控制器状态与本段起点一并核对，已复查连接和断网停止保护标记"
         if timing:
             timing.step("装载预检和计算速度")
-        original = _PathCheck(self._at, parts, picking=self._pick is not None)
+        original = (_ThroughPath(self._at, incoming, parts) if incoming is not None
+                    else _PathCheck(self._at, parts, picking=self._pick is not None))
         remaining = original
         while True:
             if self._hand_pending.is_set():
@@ -1198,7 +1292,7 @@ class Arm(_Kinematics):
                 self.wait_hand()
                 start, rate = self._stationary()
                 original.check(start)
-                if not start.matches(target):
+                if incoming is None and not start.matches(target):
                     remaining = _PathCheck(start, self._remaining(start, target), picking=self._pick is not None)
                     self._stationary()
                     if timing:
@@ -1209,35 +1303,14 @@ class Arm(_Kinematics):
                 if timing:
                     timing.step(timing.ARRIVAL,"复查已到位，未再发令")
                 return
-            mm, angle = _error(start.pose, target.pose)
-            dz = target.pose[2]-start.pose[2]
-            speed, wrist = self._speed.linear, self._speed.wrist
-            linear_accel, wrist_accel = self._speed.linear_accel, self._speed.wrist_accel
-            # 前往球上方的整段去程使用末端和转腕参数，暂停恢复后仍沿用该阶段。
-            # 到达悬停点后才切换到抓取下降参数。抬起、回程和单独回位保持原规则。
-            if dz and not outbound:
-                vertical = self._speed.up if dz > 0 else self._speed.down
-                vertical_accel = self._speed.up_accel if dz > 0 else self._speed.down_accel
-                # 按预检段判定纯升降，避免微小实测横向波动改变速度或加速度来源。
-                origin = original.first
-                if (origin[:2] == target.pose[:2] and origin[3:] == target.pose[3:]
-                        and origin[2] != target.pose[2]):
-                    speed, linear_accel = vertical, vertical_accel
-                else:
-                    speed = min(speed, vertical*mm/abs(dz))
-                    linear_accel = min(linear_accel, vertical_accel*mm/abs(dz))
-            # 单独回位若从限位附近退出，保留原有的低速限制。
-            if any(abs(q) > limit-JOINT_TOL for q,limit in zip(start.joints,MOTION_LIMITS)):
-                speed, wrist = min(speed, VERTICAL), min(wrist, DEFAULT_WRIST)
-                linear_accel = min(linear_accel, LINEAR_ACCELERATION)
-                wrist_accel = min(wrist_accel, WRIST_ACCELERATION)
-            if mm > POS_TOL and angle > ROT_TOL:
-                # 同步转腕时按整段的位移与转角比限幅。纯转腕直接使用姿态参数。
-                speed = min(speed, wrist*mm/angle)
-                linear_accel = min(linear_accel, wrist_accel*mm/angle)
+            if incoming is None:
+                command, budget = self._command(start, target, original.first, outbound)
+            else:
+                command, budget = self._command(start, mid, original.first, outbound)
+                second, duration = self._command(mid, target, mid.pose, outbound)
+                budget += duration
+            speed, wrist, linear_accel, wrist_accel = command
             now = monotonic()
-            # 短行程可能全程都在加减速，计时至少覆盖从静止加速再减速到零的时间。
-            budget = 2.*max(mm/speed, angle/wrist, sqrt(mm/linear_accel), sqrt(angle/wrist_accel))
             deadline = now + 3. + budget/rate
             last_progress, last_change = remaining.best, now
             self._check()
@@ -1254,12 +1327,22 @@ class Arm(_Kinematics):
                 # 表头保存面板设置，这里另记按本段升降、转腕和关节约束换算后的指令参数。
                 timing.note = (f"末端 {speed:g} mm/s，{linear_accel:g} mm/s²，"
                                f"转腕 {wrist:g} °/s，{wrist_accel:g} °/s²")
+                if incoming is not None:
+                    timing.note += (f"，转腕中点连续通过，过渡容差 {tol:.3f} mm，"
+                                    f"后段 {second[0]:g} mm/s，{second[2]:g} mm/s²")
                 timing.issue(remaining,start)
             try:
-                # 控制器一次完成整段直线或原地转腕，停在真实目标，不排入下一段。
                 if self._pick:
                     self._pick.previous, self._pick.previous_mm = start.pose, 0.
-                self._driver.start(target.pose, speed, wrist, linear_accel, wrist_accel)
+                if incoming is not None:
+                    # 只给中点设置容差。任一发令失败、取消或手部失联都中止整个队列，不补发。
+                    self._driver.start(mid.pose, *command, tol=tol)
+                    self._check()
+                    if self._hand_pending.is_set():
+                        raise RuntimeError("灵巧手通信暂停，已取消连续横移。")
+                    self._driver.start(target.pose, *second)
+                else:
+                    self._driver.start(target.pose, *command)
                 busy = False
                 idle_since = None
                 align = None
@@ -1290,6 +1373,8 @@ class Arm(_Kinematics):
                         self._at = target
                         break
                     if self._hand_pending.is_set():
+                        if incoming is not None:
+                            raise RuntimeError("灵巧手通信暂停，连续横移中止，未重发路线。")
                         break
                     if idle and busy:
                         # 队列、工具点、关节分次上报。等待反馈对齐，不补发运动。
@@ -1341,7 +1426,7 @@ class Arm(_Kinematics):
             original.check(stopped)
             self._at = stopped
 
-    def move(self, pose, *, outbound=False):
+    def move(self, pose, *, outbound=False, via=None):
         self._pick, self._next_pick = self._next_pick, None
         self.pick_warning = ""
         callback = self.timing
@@ -1350,12 +1435,17 @@ class Arm(_Kinematics):
         error = None
         try:
             self._check()
+            incoming = None
+            if via is not None:
+                if len(self._plan) < 2 or self._plan[0][0] != _six(via):
+                    raise ValueError("转腕中点必须是当前预检路线的下一点。")
+                _, incoming = self._plan.popleft()
             if not self._plan or self._plan[0][0] != _six(pose):
                 raise ValueError("只允许按预检顺序移动到原目标。")
             self._executing = True
             self._planned_start = None
             _, parts = self._plan.popleft()
-            self._execute(parts, timing, outbound=outbound)
+            self._execute(parts, timing, outbound=outbound, incoming=incoming)
             if timing and self._hand_pending.is_set():
                 timing.step(timing.PAUSE, "到达后等待手指恢复")
                 self.wait_hand()

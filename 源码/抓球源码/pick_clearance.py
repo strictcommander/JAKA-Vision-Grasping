@@ -1,11 +1,11 @@
 """抓取时以三指中心为基准，沿完整升降行程和收紧范围核对邻球间隙。单位为毫米。"""
 
-from math import atan2, ceil, dist, cos, degrees, hypot, radians, sin, sqrt
+from math import atan2, ceil, dist, cos, degrees, hypot, isfinite, radians, sin, sqrt
 
 import cv2
 import numpy as np
 
-from arm_motion import FEEDBACK_DEG, FEEDBACK_MM, MAX_PICK_TILT, POS_TOL, Unreachable
+from arm_motion import FEEDBACK_DEG, FEEDBACK_MM, MAX_PICK_TILT, POS_TOL, Unreachable, _error, _six
 from ball_vision import DIAMETER, MAX_DRIFT_MM
 from geometry import _rotation
 from heights import BALLS
@@ -184,10 +184,11 @@ class GraspSpace:
                 best = min(best, hypot(x,y)-HAND_RADIUS-extent-radius)
         return best-margin
 
-    def check_feedback(self, a, b, drift, *, vertical, lifting):
+    def check_feedback(self, a, b, drift, *, vertical, lifting, crossing=False):
         """超出规划预留带后，按相邻实测姿态核对与各球的净空，包含回到带内的一段。"""
         # 原有升降与横移的偏差界线只决定何时启用实测几何复核，不能据此停车。
-        if drift <= (FEEDBACK_MM + POS_TOL if vertical else TRAVEL_RESERVE):
+        # 两个实测点分属不同直线时，还需核对穿过转腕区域的整条弦。
+        if not crossing and drift <= (FEEDBACK_MM + POS_TOL if vertical else TRAVEL_RESERVE):
             return
         if not vertical:
             if not self._travel_sweep(a, b, reserve=0.):
@@ -270,6 +271,57 @@ class GraspSpace:
             if not self._travel_sweep(a, b, reserve=TRAVEL_RESERVE):
                 return False
         return True
+
+    def blend_tolerance(self, a, mid, b):
+        """高处两段直线在转腕点可预留的过渡范围，单位毫米。零表示不可连续过点。"""
+        try:
+            a, mid, b = map(_six, (a, mid, b))
+        except (TypeError, ValueError, OverflowError):
+            return 0.
+        # 水平前进，两边均要容得下过渡区和端点反馈误差。共线时也可能改变转腕进度。
+        u = (mid[0]-a[0], mid[1]-a[1])
+        v = (b[0]-mid[0], b[1]-mid[1])
+        dot = u[0]*v[0] + u[1]*v[1]
+        # 三维转向超过直角时，圆弧切点到中点的距离会大于过渡半径。
+        dot3 = dot + (mid[2]-a[2])*(b[2]-mid[2])
+        if (not isfinite(dot) or not isfinite(dot3) or dot <= 0. or dot3 < 0.
+                or min(hypot(*u), hypot(*v)) <= 2.*FEEDBACK_MM):
+            return 0.
+        d1, angle1 = _error(a, mid)
+        d2, angle2 = _error(mid, b)
+        reach = float(np.linalg.norm(self.offset)) + HAND_RADIUS + HAND_LENGTH
+        if (not all(map(isfinite, (d1, d2, angle1, angle2, reach, self.floor, self.margin, self.gap)))
+                or self.limit is not None and not isfinite(self.limit)
+                or any(not all(map(isfinite, (*xy, d))) for xy,d,_ in self.obstacles)):
+            return 0.
+        try:
+            if not self.travel_clear((a, mid, b)):
+                return 0.
+        except Unreachable:
+            return 0.
+        rate = angle1/d1 + angle2/d2
+        upper = min(FEEDBACK_MM, mid[2]-self.floor-TRAVEL_RESERVE)
+        if rate:
+            upper = min(upper, FEEDBACK_DEG/rate)
+        if upper <= 0.:
+            return 0.
+
+        def clear(tol):
+            # 两边相对中点的转角上界相加，以弧长覆盖整手外廓的转动，再叠加平移。
+            extra = tol*(1. + radians(rate)*reach)
+            return self._travel_sweep(mid, mid, reserve=TRAVEL_RESERVE+extra)
+
+        if clear(upper):
+            return upper
+        # 预留越大，净空要求越高。二分到 0.001 毫米，只取已核准的下界。
+        lower = 0.
+        while upper-lower > .001:
+            trial = (lower+upper)/2.
+            if clear(trial):
+                lower = trial
+            else:
+                upper = trial
+        return lower
 
     def _travel_sweep(self, a, b, *, reserve):
         # 预检时留出位置误差；实测轨迹已包含实际偏移，保留标定、球位和角度余量。
