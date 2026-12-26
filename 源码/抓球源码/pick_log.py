@@ -1,4 +1,4 @@
-"""抓球、回位共用三个日志文件。控制线程只计时和入队，后台写完才替换最老的一份。"""
+"""抓球、回位共用十个日志文件。控制线程只计时和入队，后台写完才替换最老的一份。"""
 
 import csv
 from datetime import datetime, timedelta
@@ -15,12 +15,12 @@ OLD_HEADER = ("序号", "步骤", "开始时间", "结束时间", "耗时(ms)", 
 TIMING_HEADER = (*OLD_HEADER, "下降(mm/s)", "上升(mm/s)", "轮次", "所属步骤序号", "所属动作")
 HEADER = (*TIMING_HEADER, "去程末端(mm/s²)", "去程转腕(°/s²)", "回程末端(mm/s²)",
           "回程转腕(°/s²)", "下降(mm/s²)", "上升(mm/s²)")
-SLOTS = ("抓球日志_1.csv", "抓球日志_2.csv", "抓球日志_3.csv")
+SLOTS = tuple(f"抓球日志_{n}.csv" for n in range(1, 11))
 _writer_lock = Lock()
 
 
 def _destination(folder):
-    # 只轮换这三个固定名称，按表内的任务开始时间排序。另存的表格不参与。
+    # 沿用旧版 1 到 3 号文件，先补空位，十份写满后按表内开始时间轮换。
     saved = []
     for name in SLOTS:
         path = folder / name

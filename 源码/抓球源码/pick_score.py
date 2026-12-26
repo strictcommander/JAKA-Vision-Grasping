@@ -76,9 +76,10 @@ def estimate(plan, profile, speed, back, grip_speed, *, rate=1.):
     travel = max(b-a for a,b in zip(profile.start_deg,profile.target_deg))
     elapsed += travel/grip_speed + CONTACT_WAIT
     # 提起后才计抓到，缺少实物确认时界面只显示预估。
-    lifted = elapsed + segment_seconds(plan.pick,plan.hover,back,rate=rate)
+    route = plan.inbound()
+    lifted = elapsed + segment_seconds(plan.pick,route[0],back,rate=rate)
     elapsed = lifted
-    for a,b in zip(plan.inbound(),plan.inbound()[1:]):
+    for a,b in zip(route,route[1:]):
         elapsed += segment_seconds(a,b,back,rate=rate)
     return Timing(lifted,elapsed+RELEASE)
 

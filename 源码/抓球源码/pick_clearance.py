@@ -188,7 +188,7 @@ class GraspSpace:
                     if dist(self.center,xy) <= radius + diameter/2.), default=0.)
 
     def travel_clear(self, points, *, lift_from=None):
-        # 相同姿态和路径逆序返回。去程避开目标球，回程把持球的下缘也计入。
+        # 去程和回程分别核对；即使未确认抓稳，也按可能持球检查净空。
         if lift_from is not None:
             if lift_from[:2] != points[0][:2] or lift_from[3:] != points[0][3:]:
                 return False

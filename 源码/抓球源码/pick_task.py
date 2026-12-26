@@ -1,5 +1,5 @@
 """用户点选后的一次抓放。收紧正常结束后保持末次指令，核实回位后才松手。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import json
 from math import dist, isfinite, radians, sin
@@ -18,6 +18,7 @@ from grip_motion import FINGERS, Gripper, load_profiles
 from heights import BALLS, CONTROLLER
 from heights import _receive
 from pick_offsets import DEFAULTS
+from pick_score import segment_seconds
 from pick_clearance import (Blocked, GraspSpace, HAND_RADIUS, TRAVEL_RESERVE, _sweep, _overlap,
                             inclined_rpy)
 from registration import write_new, stamp
@@ -233,12 +234,13 @@ class Plan:
     pick: tuple
     home: tuple
     via: tuple = ()
+    back: tuple = ()
 
     def outbound(self):
         return (*self.via, self.hover)
 
     def inbound(self):
-        return (*reversed(self.outbound()), self.home)
+        return self.back or (*reversed(self.outbound()), self.home)
 
     def points(self):
         return (*self.outbound(), self.pick, *self.inbound())
@@ -342,6 +344,28 @@ def _early_turn(plan):
     return Plan(plan.hover,plan.pick,plan.home,(*plan.via,middle))
 
 
+def _returns(plan, raised, diameter, speed):
+    """先抬至横移高度，再比较直达、升高后直达和经过转腕点的回程。"""
+    # 低放球位必须先回到正上方，再原地下降。该点即使直达也不能删除。
+    end = (raised, plan.home) if raised != plan.home else (plan.home,)
+    original = plan.inbound()
+    if original == (plan.hover, *end):
+        yield original
+        return
+
+    choices = [(plan.hover, *end), original]
+    if plan.hover[3:] == plan.pick[3:]:
+        # 同一竖直线可以多提一些，躲开同步转腕时下探的指尖。回正段不外推。
+        top = max(raised[2], plan.hover[2]+diameter)
+        choices.extend((elevated(plan.hover,z), *end)
+                       for z in _levels(top,plan.hover[2]) if z > plan.hover[2]+1.e-8)
+
+    def duration(route):
+        return sum(segment_seconds(a,b,speed) for a,b in zip((plan.pick,*route),route))
+
+    yield from sorted(choices, key=duration)
+
+
 def plan_route(arm, session, home, profiles, name, target, scene=None, *,
                speed=MotionSpeed(), return_speed=None, offsets=DEFAULTS):
     """先筛去碰桌、碰邻球的姿态，再按最小倾角、指缝间隙和往返耗时规划。"""
@@ -389,32 +413,31 @@ def plan_route(arm, session, home, profiles, name, target, scene=None, *,
             levels = iter(reversed(tuple(_levels(upper,plan.hover[2]))))
             minimum = plan.pick[2] + space.min_rise(sin(radians(pick_tilt_deg(rpy))))
             for z in levels:
-                hover = elevated(plan.pick,z)
-                if arm.can_reach(hover):
-                    first = Plan(hover,plan.pick,origin,plan.via)
-                    if z >= minimum-1.e-8:
-                        yield first
-                    direct.append((first,levels,minimum))
-                    break
-        for plan,_,minimum in direct:
-            if plan.hover[2] >= minimum-1.e-8:
-                yield _early_turn(plan)
-        for plan,levels,minimum in direct:
-            for z in levels:
                 if z < minimum-1.e-8:
                     continue
                 hover = elevated(plan.pick,z)
                 if arm.can_reach(hover):
-                    higher = Plan(hover,plan.pick,origin,plan.via)
-                    yield higher
-                    yield _early_turn(higher)
+                    first = replace(plan,hover=hover)
+                    yield first
+                    direct.append((first,levels))
+                    break
+
+        # 最低悬停点直达受阻时，先试同一抓取姿态下更高的直线，避免半路停下转腕。
+        # 去程升高增加的下降时间由自动选序按实际计划计入。
+        for plan,levels in direct:
+            turns = [_early_turn(plan)]
+            for z in levels:
+                higher = replace(plan,hover=elevated(plan.pick,z))
+                turns.append(_early_turn(higher))
+                yield higher
+            yield from turns
 
     if not space.travel_clear((raised,),lift_from=origin):
         raise Blocked("初始位或原地升降时，手指与台面或球的间隙不足。")
     if preview.via and not arm.can_reach(raised):
         raise Unreachable("初始位无法原地抬高到横移下限。")
     # 若竖直抓取点可达、上方净空处不可达，在高处倾斜并在下降中回正。
-    # 两端都按同一三指中心补偿，回程逆序通过同一预检段。
+    # 两端都按同一三指中心补偿，提起时沿同一段反向通过。
     def straightening(options, higher=False):
         if space.table is None:
             return
@@ -470,15 +493,29 @@ def plan_route(arm, session, home, profiles, name, target, scene=None, *,
             points = (raised,*plan.via[len(preview.via):],plan.hover)
             if not space.travel_clear(points):
                 continue
-            if not all(arm.can_reach(q) for q in points[1:-1]):
+            if not all(arm.can_reach(q) for q in points[1:]):
                 continue
             if not all(_screen(arm,a,b) for a,b in zip(points,points[1:])):
                 continue
-            arm.preflight(plan.points(),home_end=True)
         except Unreachable as exc:
             failure = exc
-        else:
-            return plan
+            continue
+        for route in _returns(plan,raised,diameter,back):
+            try:
+                if route != plan.inbound():
+                    lift = route[0]
+                    if not space.travel_clear((lift,raised)):
+                        continue
+                    if lift != plan.hover and not arm.can_reach(lift):
+                        continue
+                    if not _screen(arm,lift,raised):
+                        continue
+                selected = replace(plan,back=route)
+                # 按用时逐一预检，执行和自动计时共用通过的整条路线。
+                arm.preflight(selected.points(),home_end=True)
+                return selected
+            except Unreachable as exc:
+                failure = exc
     if failure:
         raise failure
     if not clear:
@@ -538,8 +575,6 @@ class Task:
         if self.log is not None:
             arm.timing = self.log.motion
         arm.move(pose, outbound=outbound)
-        if isinstance(arm.pick_warning,str) and arm.pick_warning:
-            self.report(arm.pick_warning)
 
     def _guard_segment(self, arm, **limits):
         table = getattr(self.offsets,"tip_floor_mm",None)
@@ -632,14 +667,14 @@ class Task:
                 raise RuntimeError("没有停在抓取点，未松手或自动撤回。")
             arm.check_mode()
 
-        # 复用当前会话中尚未执行的回程，不重新规划，不跳过垂直段和中间点。
+        # 执行出发前已经逐段核准的回程，保持当前会话和持球检查。
         arm.set_speed(self.return_speed)
-        for pose in plan.inbound():
+        for i,pose in enumerate(plan.inbound()):
             self._step("回程前复核")
             self.check()
             hand.check_hold()
             arm.wait_hand()
-            if pose == plan.hover:
+            if i == 0:
                 self._guard_segment(arm,vertical=True,arrival_floor=floor)
                 title = "保持手指，垂直抬起" if missed else "垂直提起"
             else:
@@ -649,9 +684,9 @@ class Task:
                     title = "已回到放球点上方，原地恢复初始高度"
                 else:
                     self._guard_segment(arm,floor_mm=floor)
-                    title = "沿原路返回，同步恢复初始高度和姿态"
+                    title = "按预检路线返回，同步恢复初始高度和姿态"
             self.report(f"{tag}   {title}")
-            self._move(arm, pose, "垂直抬起" if pose == plan.hover else "回程移动")
+            self._move(arm, pose, "垂直抬起" if i == 0 else "回程移动")
         self._step("核对回位与持球状态")
         self.check()
         hand.check_hold()
@@ -676,6 +711,9 @@ class Task:
         note = f"横移最低 Z {floor:.3f} mm，悬停 Z {plan.hover[2]:.3f} mm，抓取倾角 {tilt:.1f}°"
         if self.log is not None:
             self.log.event("抓取姿态",note)
+            back = plan.inbound()
+            stages = len(back)-1-int(plan.home[2] < floor+TRAVEL_RESERVE)
+            self.log.event("回程规划",f"提起至 Z {back[0][2]:.3f} mm，横移 {stages} 段")
         for i,pose in enumerate(plan.outbound()):
             self.check()
             lifting = i == 0 and plan.home[2] < floor + TRAVEL_RESERVE
@@ -721,7 +759,7 @@ class Task:
                 raise RuntimeError("抓取结果不明确，未自动撤回。")
             tag = f"{BALLS[name]}未确认抓稳（{reason}）"
             self._return_from_pick(arm, hand, plan, tag, floor=floor, missed=True)
-            return UnconfirmedReturn(f"{tag}，已沿原路回到初始位置并松手。")
+            return UnconfirmedReturn(f"{tag}，已按预检路线回到初始位置并松手。")
         if result.get("stable_fingers") != FINGERS:
             raise RuntimeError("三指收紧复核结果不完整，未自动撤回。")
         tag += "   三指受阻均已复核"

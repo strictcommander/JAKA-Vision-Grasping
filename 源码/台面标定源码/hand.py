@@ -29,6 +29,12 @@ MAX_ANGLE = 75.0
 DRIVE_MAX = {"baseball": 230, "tennis": 220, "pingpong": 200}
 
 
+def valid_current_limits(limits):
+    """三指必须使用同一套已知保护值。读到原厂设置时仍按原厂上限保护。"""
+    return (len(limits) == len(FINGERS) and all(type(v) is int for v in limits)
+            and tuple(limits) in ((250,)*3, (500,)*3))
+
+
 def sdk_folder():
     if getattr(sys, "frozen", False):
         return Path(sys._MEIPASS) / "hand_sdk"
@@ -76,7 +82,7 @@ class Hand:
         self.confirm_link()
         self.limits = self.values("safe_current")
         self.temps = self.values("safe_temperature")
-        if self.limits != [250] * 3 or not all(55 <= t <= 85 for t in self.temps):
+        if not valid_current_limits(self.limits) or not all(55 <= t <= 85 for t in self.temps):
             raise RuntimeError("灵巧手的保护参数与试验设置不符，未更改设备。")
         sleep(0.15)
         if any(self.values("motor_temperature")):
@@ -140,8 +146,11 @@ class Hand:
     def fresh(self):
         # 厂商的 C 接口不提供状态时间戳。重新建立只读反馈会话，
         # 确认新实例从无温度缓存到收到有效上报，避免保存断流前的缓存。
+        previous = (tuple(self.limits), tuple(self.temps))
         self.close()
         self.connect()
+        if previous != (tuple(self.limits), tuple(self.temps)):
+            raise RuntimeError("重连后保护参数发生变化，未继续动作。")
         return self.read()
 
     def close(self):

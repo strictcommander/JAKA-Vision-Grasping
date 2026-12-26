@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from heights import BALLS, _latest, load_heights
-from hand import DRIVE_MAX
+from hand import DRIVE_MAX, valid_current_limits
 
 HEIGHT_KEYS = ("recorded_at", "z_mm", "calibration", "current_tool_id", "current_user_id")
 ANGLES = ("start_deg", "target_deg", "angles_deg")
@@ -47,8 +47,10 @@ def _validate(data, ball):
     if (max(data["drive_by_finger"]) != data["drive_setting"]
             or any(type(v) is not int or v < 200 for v in data["drive_by_finger"])):
         raise ValueError("三指的力矩设定记录无效。")
+    if not valid_current_limits(data["limit_ma"]):
+        raise ValueError("三指电流保护值不一致或不在允许范围内。")
     for current, peak, limit in zip(data["currents_ma"], data["peak_ma"], data["limit_ma"]):
-        if limit != 250 or not abs(current) <= peak <= limit:
+        if not abs(current) <= peak <= limit:
             raise ValueError("三指电流、峰值或硬件限流值异常。")
 
 
