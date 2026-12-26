@@ -12,13 +12,16 @@ from pathlib import Path
 import sys
 from threading import Event, Lock
 from time import monotonic, perf_counter, sleep
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 from weakref import WeakSet
 
 import cv2
 
 from geometry import _rotation, orientation_difference_deg
 from heights import CONTROLLER, _receive, require_controller_ip
+
+if TYPE_CHECKING:
+    from pick_clearance import GraspSpace
 
 
 # 仅用于运动学预检和运行监控的采样间隔，不作为机械臂的停止点。
@@ -115,9 +118,25 @@ class _PickGuard:
     tip_floor: float | None
     center_offset: tuple | None
     hand_radius: float | None
+    geometry: "GraspSpace | None" = None
     arrived: bool = False
     drift_count: int = 0
     peak_mm: float = 0.
+    previous: tuple | None = None
+    previous_mm: float = 0.
+
+    def observe(self, pose, original, remaining):
+        # 先记当前实测帧。即使本帧另有高度、姿态或关节异常，日志也包含峰值。
+        drift = _segment_distance(original.first, original.last, pose)
+        if remaining is not original:
+            drift = max(drift, _segment_distance(remaining.first, remaining.last, pose))
+        if drift > FEEDBACK_MM:
+            self.drift_count += 1
+            self.peak_mm = max(self.peak_mm, drift)
+        if self.geometry is not None:
+            self.geometry.check_feedback(self.previous, pose, max(self.previous_mm, drift),
+                                         vertical=self.vertical, lifting=self.arrival_floor is not None)
+        self.previous, self.previous_mm = pose, drift
 
     def check(self, pose, *, target=False):
         if self.tip_floor is not None:
@@ -263,7 +282,7 @@ class _Route:
 class _PathCheck:
     """把反馈投影到预检直线或原地转腕的旋转轴上，不在采样点停车。"""
 
-    def __init__(self, start, parts, *, pick_limit=None):
+    def __init__(self, start, parts, *, picking=False):
         self.nodes = [start, *parts]
         self.first, self.last = start.pose, parts[-1].pose
         self.length, self.angle = _error(self.first, self.last)
@@ -279,8 +298,7 @@ class _PathCheck:
         self.last_joints = start.joints
         self.pending_at = None
         self.require_recovery = False
-        self.drift_mm = 0.
-        self.pick_limit = pick_limit
+        self.picking = picking
 
     def _progress(self, pose):
         if self.rotating:
@@ -300,14 +318,13 @@ class _PathCheck:
             now = monotonic() if moving_at is None else moving_at
             if now-self.pending_at > TRANSIENT_SECONDS:
                 raise RuntimeError(f"机械臂轨迹波动后，未在 {TRANSIENT_SECONDS*1000:g} ms 内收到复核反馈。")
-        # 抓球在途偏差逐帧核对预留间隙。反向运动和非抓球段仍须下一帧恢复。
+        # 抓球运动中的侧偏只记日志。独立回位、停稳与暂停复核仍按原位置要求。
         moving = moving_at is not None and not self.require_recovery
         transient = False
-        if distance > FEEDBACK_MM:
-            limit = self.pick_limit if self.pick_limit is not None else FEEDBACK_MM + POS_TOL
-            if not moving or distance > limit:
+        if distance > FEEDBACK_MM and not (self.picking and moving_at is not None):
+            if not moving or distance > FEEDBACK_MM + POS_TOL:
                 raise RuntimeError(f"机械臂偏离预检直线 {distance:.3f} mm。")
-            transient = self.pick_limit is None
+            transient = True
         if overshoot > self.tol:
             raise RuntimeError(f"机械臂越过路径终点 {overshoot:.3f}{unit}。")
         if reverse > self.tol:
@@ -360,9 +377,9 @@ class _PathCheck:
             except RuntimeError as exc:
                 raise RuntimeError(f"{error} {exc}") from exc
         self.last_joints = point.joints
-        self.drift_mm = distance if distance > FEEDBACK_MM else 0.
         self.require_recovery = transient
-        self.pending_at = moving_at if transient or self.drift_mm else None
+        # 保留异常反馈后的 50 ms 新鲜度检查，不要求侧偏在下一帧恢复。
+        self.pending_at = moving_at if transient or distance > FEEDBACK_MM else None
         if error:
             # 复核后立即读下一帧完整状态，不在这里插入等待或后台预检。
             self.pending_at = monotonic()
@@ -927,10 +944,12 @@ class Arm(_Kinematics):
                     raise
                 raise RuntimeError(f"{exc} 关闭机械臂连接失败。{close_error}") from exc
 
-    def _sample(self):
+    def _sample(self, *, paths=None):
         self._check()
         point, idle, rate = self._driver.sample()
         self.speed_ratio = rate
+        if paths is not None and self._pick:
+            self._pick.observe(point.pose, *paths)
         _check_joints(point.joints, "实测")
         self._check()
         return point, idle, rate
@@ -1082,7 +1101,7 @@ class Arm(_Kinematics):
         self._speed = speed
 
     def guard_pick_segment(self, *, floor_mm=None, vertical=False, arrival_floor=None,
-                           tip_floor=None, center_offset=None, hand_radius=None):
+                           tip_floor=None, center_offset=None, hand_radius=None, geometry=None):
         """只约束下一次 move，包含该段的暂停、恢复和到位复核。"""
         if type(vertical) is not bool:
             raise ValueError("抓球升降标志必须为布尔值。")
@@ -1103,7 +1122,8 @@ class Arm(_Kinematics):
             if (isinstance(hand_radius, bool) or not isinstance(hand_radius, Real)
                     or not isfinite(hand_radius) or hand_radius <= 0):
                 raise ValueError("手部半径必须为有效正数。")
-        self._next_pick = _PickGuard(floor_mm, vertical, arrival_floor, tip_floor, center_offset, hand_radius)
+        self._next_pick = _PickGuard(floor_mm, vertical, arrival_floor, tip_floor, center_offset, hand_radius,
+                                     geometry)
 
     def _confirm_pick_arrival(self, point):
         if self._pick:
@@ -1168,13 +1188,7 @@ class Arm(_Kinematics):
             timing.note = "控制器状态与本段起点一并核对，已复查连接和断网停止保护标记"
         if timing:
             timing.step("装载预检和计算速度")
-        pick_limit = None
-        if self._pick:
-            # 仅带全段高度保护的抓球横移使用规划预留的 2 mm，其余抓球段保持原限值。
-            transfer = (self._pick.floor_mm is not None and not self._pick.vertical
-                        and self._at.pose[:2] != target.pose[:2])
-            pick_limit = 2*FEEDBACK_MM if transfer else FEEDBACK_MM + POS_TOL
-        original = _PathCheck(self._at, parts, pick_limit=pick_limit)
+        original = _PathCheck(self._at, parts, picking=self._pick is not None)
         remaining = original
         while True:
             if self._hand_pending.is_set():
@@ -1185,7 +1199,7 @@ class Arm(_Kinematics):
                 start, rate = self._stationary()
                 original.check(start)
                 if not start.matches(target):
-                    remaining = _PathCheck(start, self._remaining(start, target), pick_limit=pick_limit)
+                    remaining = _PathCheck(start, self._remaining(start, target), picking=self._pick is not None)
                     self._stationary()
                     if timing:
                         timing.step("恢复后计算速度")
@@ -1243,6 +1257,8 @@ class Arm(_Kinematics):
                 timing.issue(remaining,start)
             try:
                 # 控制器一次完成整段直线或原地转腕，停在真实目标，不排入下一段。
+                if self._pick:
+                    self._pick.previous, self._pick.previous_mm = start.pose, 0.
                 self._driver.start(target.pose, speed, wrist, linear_accel, wrist_accel)
                 busy = False
                 idle_since = None
@@ -1250,7 +1266,7 @@ class Arm(_Kinematics):
                 if self._pick and remaining is original:
                     align = lambda joints: self._align_feedback(joints, deadline)
                 while True:
-                    point, idle, _ = self._sample()
+                    point, idle, _ = self._sample(paths=(original, remaining))
                     if timing:
                         sampled_at = perf_counter()
                     now = monotonic()
@@ -1268,11 +1284,6 @@ class Arm(_Kinematics):
                     progress = remaining.check(point, moving_at=moving_at, align=align)
                     if remaining is not original:
                         original.check(point, moving_at=moving_at)
-                    if self._pick:
-                        drift = max(remaining.drift_mm, original.drift_mm)
-                        if drift:
-                            self._pick.drift_count += 1
-                            self._pick.peak_mm = max(self._pick.peak_mm, drift)
                     if timing:
                         timing.sample(sampled_at,progress,idle)
                     if arrived:

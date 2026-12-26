@@ -5,7 +5,7 @@ from math import atan2, ceil, dist, cos, degrees, hypot, radians, sin, sqrt
 import cv2
 import numpy as np
 
-from arm_motion import FEEDBACK_DEG, FEEDBACK_MM, MAX_PICK_TILT, Unreachable
+from arm_motion import FEEDBACK_DEG, FEEDBACK_MM, MAX_PICK_TILT, POS_TOL, Unreachable
 from ball_vision import DIAMETER, MAX_DRIFT_MM
 from geometry import _rotation
 from heights import BALLS
@@ -162,24 +162,58 @@ class GraspSpace:
 
     def clearance(self, r):
         """返回最小间隙。固定姿态竖直移动，水平投影覆盖下降、收紧和提起的全过程。"""
-        if not self.neighbors:
+        return self._hand_gap(r, self.neighbors, self.gap, self.margin)
+
+    def _hand_gap(self, r, neighbors, gap, margin):
+        if not neighbors:
             return float("inf")
         tilt = hypot(r[0,2], r[1,2])
         # 将从张开位置到中心的整条线段加厚，包含指截面、指根和倾斜引起的水平位移。
         extent = FINGER_LENGTH*tilt
         fingers = [(r[0,0]*a+r[0,1]*b, r[1,0]*a+r[1,1]*b, rad+extent)
                    for a,b,rad in self.fingers]
-        palm_low = self.gap - FINGER_LENGTH*r[2,2] - PALM_RADIUS*tilt
+        palm_low = gap - FINGER_LENGTH*r[2,2] - PALM_RADIUS*tilt
         best = float("inf")
-        for x,y,radius in self.neighbors:
-            if palm_low <= 2*radius + self.margin:
+        for x,y,radius in neighbors:
+            if palm_low <= 2*radius + margin:
                 best = min(best, hypot(x,y)-PALM_RADIUS-HAND_LENGTH*tilt-radius)
             if fingers:
                 for dx,dy,rad in fingers:
                     best = min(best, _distance(x,y,dx,dy)-rad-radius)
             else:
                 best = min(best, hypot(x,y)-HAND_RADIUS-extent-radius)
-        return best-self.margin
+        return best-margin
+
+    def check_feedback(self, a, b, drift, *, vertical, lifting):
+        """超出规划预留带后，按相邻实测姿态核对与各球的净空，包含回到带内的一段。"""
+        # 原有升降与横移的偏差界线只决定何时启用实测几何复核，不能据此停车。
+        if drift <= (FEEDBACK_MM + POS_TOL if vertical else TRAVEL_RESERVE):
+            return
+        if not vertical:
+            if not self._travel_sweep(a, b, reserve=0.):
+                raise RuntimeError("实测手部横移或原地升降时与台面或球的间隙不足。")
+            return
+        # 低处允许接近目标球。重算全部邻球，不能复用按原中心筛选的近邻列表。
+        r = _rotation(a[3:])
+        center = np.asarray(a[:3]) + r @ self.offset
+        # 按前一帧的手部外廓加厚，覆盖两帧间的平移以及相对轴角转动。
+        turn = float(np.linalg.norm(cv2.Rodrigues(r.T @ _rotation(b[3:]))[0]))
+        reach = float(np.linalg.norm(self.offset)) + HAND_RADIUS + HAND_LENGTH
+        swing = 2.*sin(turn/2.)*reach
+        center[:2] += (np.asarray(b[:2])-a[:2])/2.
+        margin = self.margin - TRAVEL_RESERVE + dist(a[:2], b[:2])/2. + swing
+        gap = self.gap + center[2] + self.offset[2] - self.z - max(0., a[2]-b[2]) - swing
+        neighbors = [(xy[0]-center[0],xy[1]-center[1],diameter/2.)
+                     for xy,diameter,own in self.obstacles if not own]
+        if self._hand_gap(r, neighbors, gap, margin) <= 0.:
+            raise RuntimeError("实测升降时手指或手掌与邻球的间隙不足。")
+        if lifting:
+            # 抓稳与否都按可能持球检查，球心可在视觉中心和补偿后的中心之间。
+            target, diameter, _ = self.obstacles[0]
+            shift = target - self.center
+            if any(_distance(x,y,*shift) <= radius + diameter/2. + margin
+                   for x,y,radius in neighbors):
+                raise RuntimeError("实测提起时所持球与邻球的间隙不足。")
 
     def approach_rise(self, tilt):
         # 横移插值的弧弦误差也会作用于悬停端点，预留其上界，不改变抓取点。
@@ -233,16 +267,23 @@ class GraspSpace:
             if not (index == 0 and lift_from is not None):
                 if min(a[2],b[2]) < self.floor+TRAVEL_RESERVE-1.e-8:
                     return False
-            for left,right,z0,z1,error in _sweep(a,b,self.offset):
-                if self.limit is not None and min(z0,z1) <= self.limit+TRAVEL_RESERVE+self.angle_error:
+            if not self._travel_sweep(a, b, reserve=TRAVEL_RESERVE):
+                return False
+        return True
+
+    def _travel_sweep(self, a, b, *, reserve):
+        # 预检时留出位置误差；实测轨迹已包含实际偏移，保留标定、球位和角度余量。
+        margin = self.margin - TRAVEL_RESERVE + reserve
+        for left,right,z0,z1,error in _sweep(a,b,self.offset):
+            if self.limit is not None and min(z0,z1) <= self.limit+reserve+self.angle_error:
+                return False
+            for xy,diameter,own in self.obstacles:
+                floor = self.z + diameter + reserve + self.angle_error
+                if own:
+                    floor -= self.gap
+                if min(z0,z1) >= floor:
+                    continue
+                interval = _overlap(left,right,xy,HAND_RADIUS+diameter/2+error+margin)
+                if interval and min(z0+u*(z1-z0) for u in interval) < floor-1.e-8:
                     return False
-                for xy,diameter,own in self.obstacles:
-                    floor = self.z + diameter + TRAVEL_RESERVE + self.angle_error
-                    if own:
-                        floor -= self.gap
-                    if min(z0,z1) >= floor:
-                        continue
-                    interval = _overlap(left,right,xy,HAND_RADIUS+diameter/2+error+self.margin)
-                    if interval and min(z0+u*(z1-z0) for u in interval) < floor-1.e-8:
-                        return False
         return True

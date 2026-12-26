@@ -1,5 +1,5 @@
 """用户点选后的一次抓放。收紧正常结束后保持末次指令，核实回位后才松手。"""
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import json
 from math import cos, dist, isfinite, radians, sin
@@ -243,6 +243,7 @@ class Plan:
     via: tuple = ()
     back: tuple = ()
     shift_mm: float = 0.
+    geometry: GraspSpace | None = field(default=None, compare=False, repr=False)
 
     def outbound(self):
         return (*self.via, self.hover)
@@ -646,7 +647,7 @@ def _center_steps(arm,session,profiles,name,target,grasp_xy,preview,space,
                         continue
                     if not _screen(arm,lift,raised):
                         continue
-                selected = replace(plan,back=route,shift_mm=shift_mm)
+                selected = replace(plan,back=route,shift_mm=shift_mm,geometry=space)
                 # 按用时逐一预检，执行和自动计时共用通过的整条路线。
                 arm.preflight(selected.points(),home_end=True)
                 yield selected
@@ -714,12 +715,12 @@ class Task:
             arm.timing = self.log.motion
         arm.move(pose, outbound=outbound)
 
-    def _guard_segment(self, arm, name, **limits):
+    def _guard_segment(self, arm, name, plan, **limits):
         table = tip_limit(name,self.offsets)
         if table is not None:
             limits.update(tip_floor=table, center_offset=self.session.result["tcp_to_center_tool_mm"],
                           hand_radius=HAND_RADIUS)
-        arm.guard_pick_segment(**limits)
+        arm.guard_pick_segment(geometry=plan.geometry, **limits)
 
     def check(self):
         if self.stop.is_set():
@@ -813,15 +814,15 @@ class Task:
             hand.check_hold()
             arm.wait_hand()
             if i == 0:
-                self._guard_segment(arm,name,vertical=True,arrival_floor=floor)
+                self._guard_segment(arm,name,plan,vertical=True,arrival_floor=floor)
                 title = "保持手指，垂直抬起" if missed else "垂直提起"
             else:
                 self.inspect(_camera_ready)
                 if pose == plan.home and pose[2] < floor + TRAVEL_RESERVE:
-                    self._guard_segment(arm,name)
+                    self._guard_segment(arm,name,plan)
                     title = "已回到放球点上方，原地恢复初始高度"
                 else:
-                    self._guard_segment(arm,name,floor_mm=floor)
+                    self._guard_segment(arm,name,plan,floor_mm=floor)
                     title = "按预检路线返回，同步恢复初始高度和姿态"
             self.report(f"{tag}   {title}")
             self._move(arm, pose, "垂直抬起" if i == 0 else "回程移动")
@@ -858,10 +859,10 @@ class Task:
             if lifting:
                 if pose[:2]+pose[3:] != plan.home[:2]+plan.home[3:]:
                     raise RuntimeError("初始位低，须先保持姿态原地升高。")
-                self._guard_segment(arm,name,arrival_floor=floor)
+                self._guard_segment(arm,name,plan,arrival_floor=floor)
                 self.report(f"{tag}   先原地升高到横移高度")
             else:
-                self._guard_segment(arm,name,floor_mm=floor)
+                self._guard_segment(arm,name,plan,floor_mm=floor)
                 self.report(f"{tag}   前往{BALLS[name]}上方，{note}")
             self._move(arm, pose, "原地升高" if lifting else "去程移动", outbound=not lifting)
             self._step("去程复核" if pose != plan.hover else "下降前复核")
@@ -873,7 +874,7 @@ class Task:
             raise ValueError(f"未下降。{exc}") from exc
         self.check()
         self.report(f"第 {target.cell} 格   下降至 Z {plan.pick[2]:.3f} mm，抓取倾角 {low:.1f}°")
-        self._guard_segment(arm,name,vertical=True)
+        self._guard_segment(arm,name,plan,vertical=True)
         self._move(arm, plan.pick, "垂直下降")
         self._step("收紧前检查")
         self.check()
