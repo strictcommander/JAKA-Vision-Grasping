@@ -1,0 +1,212 @@
+"""抓取时以三指中心为基准，沿完整升降行程和收紧范围核对邻球间隙。单位为毫米。"""
+
+from math import atan2, ceil, dist, cos, degrees, hypot, radians, sin, sqrt
+
+import cv2
+import numpy as np
+
+from arm_motion import FEEDBACK_DEG, FEEDBACK_MM, MAX_PICK_TILT, Unreachable
+from ball_vision import DIAMETER, MAX_DRIFT_MM
+from geometry import _rotation
+from heights import BALLS
+
+
+PALM_SIDE = 75.
+PALM_HEIGHT = FINGER_LENGTH = 110.
+PAD_RADIUS = 15. / sqrt(2.)   # 正方形指截面的外接圆半径。
+PALM_RADIUS = PALM_SIDE / sqrt(2.)
+# 021S 零姿态模型最远顶点到掌轴 106.224 mm。高处转腕按全外廓计算。
+HAND_RADIUS = 107.
+HAND_LENGTH = PALM_HEIGHT + FINGER_LENGTH
+TRAVEL_RESERVE = 2. * FEEDBACK_MM
+
+
+class Blocked(ValueError):
+    """候选姿态或路径与邻球、桌面冲突。"""
+
+
+def inclined_rpy(yaw, angle, direction):
+    """在世界水平面内选择倾斜方向，整个工具轴的合成倾角受限。"""
+    if not 0. <= angle <= MAX_PICK_TILT:
+        raise ValueError("抓取倾角超出范围。")
+    if not angle:
+        return 180., 0., yaw
+    a = radians(direction)
+    axis = np.array((sin(a), -cos(a), 0.))
+    r = cv2.Rodrigues(axis * radians(angle))[0] @ _rotation((180., 0., yaw))
+    return tuple(map(degrees, (atan2(r[2,1],r[2,2]), atan2(-r[2,0], hypot(r[0,0],r[1,0])),
+                               atan2(r[1,0],r[0,0]))))
+
+
+def _distance(x, y, dx, dy):
+    """点到从原点伸出的有限线段的距离。"""
+    length2 = dx*dx + dy*dy
+    t = min(1., max(0., (x*dx+y*dy)/length2)) if length2 else 0.
+    return hypot(x-t*dx, y-t*dy)
+
+
+def _fingers(mount):
+    # 单指居中，两侧指朝另外两角的对角线。外伸从方掌边缘算起。
+    # 两侧指根弯曲轴在掌心坐标约 (−31.86, ±25)，其到对角线的偏差也计入外廓。
+    for angle, reach, root_error in ((0., PALM_SIDE/2+15., .2),
+                                     (135., PALM_RADIUS+25., 5.),
+                                     (-135., PALM_RADIUS+25., 5.)):
+        a = radians(mount + angle)
+        yield reach*cos(a), reach*sin(a), PAD_RADIUS+root_error
+
+
+def _sweep(start, end, offset):
+    """与机械臂相同的直线平移和相对轴角插值。下缘高度折算到竖直手腕的 TCP。"""
+    first, last = np.array(start[:3]), np.array(end[:3])
+    rotation = _rotation(start[3:])
+    axis = cv2.Rodrigues(rotation.T @ _rotation(end[3:]))[0]
+    angle = float(np.linalg.norm(axis))
+    if angle >= np.pi-1e-8:
+        raise Unreachable("两姿态相差 180°，转腕方向不唯一。")
+    n = max(1,ceil(angle/radians(4.)))
+    # 旋转点到转轴的距离不超过到工具点的距离。按二阶导数界补偿弦与弧的差。
+    sag = (angle/n)**2 / 8
+    radius = float(np.linalg.norm(offset))
+    swing = float(np.linalg.norm((rotation @ axis)[:2]))/angle if angle else 0.
+    ez = (radius + HAND_RADIUS + HAND_LENGTH)*sag*swing
+    exy = (radius + HAND_LENGTH)*sag
+    def edge(t):
+        r = rotation @ cv2.Rodrigues(axis*t)[0]
+        center = first + t*(last-first) + r @ offset
+        tilt = float(np.linalg.norm(r[2,:2]))
+        # 以三指中心为基准，将手指外缘因倾斜下降的距离也计入净空。
+        low = center[2]+offset[2]-HAND_RADIUS*tilt+HAND_LENGTH*min(0.,-r[2,2])
+        return center[:2],low-ez,HAND_LENGTH*tilt
+    a,z0,w0 = edge(0.)
+    for i in range(1,n+1):
+        b,z1,w1 = edge(i/n)
+        yield a,b,z0,z1,exy+max(w0,w1)
+        a,z0,w0 = b,z1,w1
+
+
+def _overlap(left,right,center,radius):
+    """求整条弦落在保护圆里的参数区间，包含端点。"""
+    delta = right-left
+    length2 = float(delta @ delta)
+    if not length2:
+        return (0.,1.) if dist(center,left) <= radius else None
+    u = float((center-left) @ delta / length2)
+    perp2 = float(np.sum((center-left-u*delta)**2))
+    if perp2 > radius**2:
+        return None
+    half = sqrt(max(0.,(radius**2-perp2)/length2))
+    lo,hi = max(0.,u-half),min(1.,u+half)
+    return (lo,hi) if lo <= hi else None
+
+
+class GraspSpace:
+    def __init__(self, session, name, target, balls, grasp_xy, z, offsets):
+        t = session.result
+        self.offset = np.asarray(t["tcp_to_center_tool_mm"], dtype=float)
+        reference = (_rotation(t["reference_pose"][3:]) @ self.offset)[:2]
+        self.center = np.asarray(grasp_xy) + reference
+        self.z = z
+        self.floor = z + DIAMETER[name]
+        self.table = getattr(offsets, "tip_floor_mm", None)
+        mount = getattr(offsets, "finger_yaw_deg", None)
+        self.fingers = tuple(_fingers(mount)) if mount is not None else ()
+        # 未知台面基准时只允许原先的正抓高度。不能据联合标定的 TCP 高度推算桌面。
+        if self.table is not None and z <= self.table:
+            raise Blocked(f"{BALLS[name]}抓取 Z 不高于指尖基准 Z，请核对高度。")
+        self.gap = z-self.table if self.table is not None else 0.
+        self.angle_error = 2.*sin(radians(FEEDBACK_DEG)/2)*(float(np.linalg.norm(self.offset))+HAND_RADIUS)
+        self.margin = MAX_DRIFT_MM + TRAVEL_RESERVE + self.angle_error + max(t["max_mm"], t["check_mm"])
+        self.neighbors = []
+        self.obstacles = [(np.asarray(target.arm_xy)+reference, DIAMETER[name], True)]
+        shift = np.asarray(target.arm_xy) - grasp_xy
+        for key, other in balls.items():
+            if key == name:
+                continue
+            xy = np.asarray(other.arm_xy) + reference
+            if not other.stable or not np.isfinite(xy).all():
+                raise Blocked(f"{BALLS[key]}位置不稳定，无法核对指尖间隙。")
+            x, y = map(float, xy-self.center)
+            radius = DIAMETER[key]/2
+            # 抓起的球可能位于识别球心与已补偿的三指中心之间，检查整段。
+            if _distance(x, y, *shift) <= radius + DIAMETER[name]/2 + MAX_DRIFT_MM:
+                raise Blocked(f"提起{BALLS[name]}时可能碰到{BALLS[key]}，两球间隙不足。")
+            self.obstacles.append((xy, DIAMETER[key], False))
+            if hypot(x,y) <= HAND_RADIUS + radius + self.margin + FINGER_LENGTH*sin(radians(MAX_PICK_TILT)):
+                self.neighbors.append((x, y, radius))
+
+    def allowed_tilt(self, angle):
+        # 实测离桌余量不足时不通过降低抓取点或抬高球心来凑倾角。
+        if not 0. <= angle <= MAX_PICK_TILT:
+            return False
+        return angle == 0 or (self.table is not None and
+                              self.gap > HAND_RADIUS*sin(radians(angle)) + FEEDBACK_MM + self.angle_error)
+
+    def clearance(self, r):
+        """返回最小间隙。固定姿态竖直移动，水平投影覆盖下降、收紧和提起的全过程。"""
+        if not self.neighbors:
+            return float("inf")
+        tilt = hypot(r[0,2], r[1,2])
+        # 将从张开位置到中心的整条线段加厚，包含指截面、指根和倾斜引起的水平位移。
+        extent = FINGER_LENGTH*tilt
+        fingers = [(r[0,0]*a+r[0,1]*b, r[1,0]*a+r[1,1]*b, rad+extent)
+                   for a,b,rad in self.fingers]
+        palm_low = self.gap - FINGER_LENGTH*r[2,2] - PALM_RADIUS*tilt
+        best = float("inf")
+        for x,y,radius in self.neighbors:
+            if palm_low <= 2*radius + self.margin:
+                best = min(best, hypot(x,y)-PALM_RADIUS-HAND_LENGTH*tilt-radius)
+            if fingers:
+                for dx,dy,rad in fingers:
+                    best = min(best, _distance(x,y,dx,dy)-rad-radius)
+            else:
+                best = min(best, hypot(x,y)-HAND_RADIUS-extent-radius)
+        return best-self.margin
+
+    def straightening_clear(self, gap, degrees_tilt, rise):
+        """悬停时倾斜，降到球心时回正。对同一水平转轴的整段运动取几何上界。"""
+        if self.table is None or not 0. < degrees_tilt <= MAX_PICK_TILT:
+            return False
+        angle = radians(degrees_tilt)
+        radius = float(np.linalg.norm(self.offset))
+        # 三指中心两端已对齐，补偿直线和旋转圆弧之间的最大偏差。
+        sag = radius * angle**2 / 8.
+        # 从最低点反向看，中心上升量始终大于偏心误差与最外指下沉量。
+        if rise <= HAND_RADIUS*angle + radius*angle**2/2.:
+            return False
+        if not self.neighbors:
+            return True
+        # 方掌最低面高于所有邻球时，只需计算手指。否则按整个手的长度计算。
+        palm = self.gap + FINGER_LENGTH*cos(angle) - PALM_RADIUS*sin(angle) - sag
+        length = FINGER_LENGTH if all(palm > 2*r+self.margin for _,_,r in self.neighbors) else HAND_LENGTH
+        return gap > length*sin(angle) + HAND_RADIUS*(1.-cos(angle)) + sag
+
+    def min_rise(self, tilt):
+        """由悬停端点处的手部投影求必要升高量。整段扫掠另行检查。"""
+        radius = HAND_RADIUS + HAND_LENGTH*tilt + self.margin
+        return max((diameter + TRAVEL_RESERVE + self.angle_error + HAND_RADIUS*tilt
+                    - (self.gap if own else 0.) for xy,diameter,own in self.obstacles
+                    if dist(self.center,xy) <= radius + diameter/2.), default=0.)
+
+    def travel_clear(self, points, *, lift_from=None):
+        # 相同姿态和路径逆序返回。去程避开目标球，回程把持球的下缘也计入。
+        if lift_from is not None:
+            if lift_from[:2] != points[0][:2] or lift_from[3:] != points[0][3:]:
+                return False
+            points = (lift_from, *points)
+        for index,(a,b) in enumerate(zip(points,points[1:])):
+            if not (index == 0 and lift_from is not None):
+                if min(a[2],b[2]) < self.floor+TRAVEL_RESERVE-1.e-8:
+                    return False
+            for left,right,z0,z1,error in _sweep(a,b,self.offset):
+                if self.table is not None and min(z0,z1) <= self.table+TRAVEL_RESERVE+self.angle_error:
+                    return False
+                for xy,diameter,own in self.obstacles:
+                    floor = self.z + diameter + TRAVEL_RESERVE + self.angle_error
+                    if own:
+                        floor -= self.gap
+                    if min(z0,z1) >= floor:
+                        continue
+                    interval = _overlap(left,right,xy,HAND_RADIUS+diameter/2+error+self.margin)
+                    if interval and min(z0+u*(z1-z0) for u in interval) < floor-1.e-8:
+                        return False
+        return True

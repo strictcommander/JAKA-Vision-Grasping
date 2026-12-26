@@ -34,8 +34,9 @@ MIN_VERTICAL_ACCEL, MAX_VERTICAL_ACCEL = MIN_LINEAR_ACCEL, MAX_LINEAR_ACCEL
 POS_TOL, ROT_TOL, JOINT_TOL = .5, .25, .75
 # 实测反馈允许小幅抖动，与逆解精度和机械限位余量分开。
 FEEDBACK_MM, FEEDBACK_DEG, FEEDBACK_JOINT = 1., .5, 1.
-# 运动中仅复核一次轻微波动，额外余量取原有位姿容差，停稳及到位的要求不变。
+# 运动中仅复核一次轻微波动，停稳及到位的要求不变。
 TRANSIENT_SECONDS = .05
+MAX_PICK_TILT = 15.
 SETTLE_SECONDS = .6
 MAX_JOINT_STEP = 10.
 # 实验设备在 Cobo π 中的关节限位，正负限位对称。换设备时须核对。
@@ -83,6 +84,48 @@ def _six(values):
 
 def _error(a, b):
     return dist(a[:3], b[:3]), orientation_difference_deg(a[3:], b[3:])
+
+
+def pick_tilt_deg(rpy):
+    """工具正 Z 轴与竖直向下的夹角，角度单位为度。"""
+    x, y, z = _rotation(rpy)[:, 2]
+    return degrees(atan2(hypot(x, y), -z))
+
+
+def check_tip_floor(pose, tip_floor, center_offset, hand_radius):
+    """按当前姿态折算至竖直指尖基准，触及桌面即拒绝。"""
+    r = _rotation(pose[3:])
+    if r[2,2] >= 0.:
+        raise RuntimeError("工具轴未朝下，无法核实指尖离桌高度。")
+    low = (pose[2] + (r @ center_offset)[2] + center_offset[2]
+           - hand_radius * hypot(r[2,0], r[2,1]))
+    if not low > tip_floor:
+        raise RuntimeError(f"手部下缘离桌余量 {low-tip_floor:.3f} mm，不能触及桌面。")
+
+
+@dataclass
+class _PickGuard:
+    floor_mm: float | None
+    vertical: bool
+    arrival_floor: float | None
+    tip_floor: float | None
+    center_offset: tuple | None
+    hand_radius: float | None
+    arrived: bool = False
+    drift_count: int = 0
+    peak_mm: float = 0.
+
+    def check(self, pose, *, target=False):
+        if self.tip_floor is not None:
+            check_tip_floor(pose, self.tip_floor, self.center_offset, self.hand_radius)
+        # 低位起升只在到位后检查横移所需高度，后续停稳复核也必须满足。
+        for floor in (self.floor_mm, self.arrival_floor if target or self.arrived else None):
+            if floor is not None and pose[2] < floor:
+                raise RuntimeError(f"工具点高度 {pose[2]:.3f} mm 低于抓球要求 {floor:.3f} mm。")
+        if self.vertical:
+            tilt = pick_tilt_deg(pose[3:])
+            if tilt > MAX_PICK_TILT + 1.e-12:
+                raise RuntimeError(f"抓球升降时工具轴倾角 {tilt:.3f}° 超过 {MAX_PICK_TILT:g}°。")
 
 
 def _close(a, b):
@@ -216,7 +259,7 @@ class _Route:
 class _PathCheck:
     """把反馈投影到预检直线或原地转腕的旋转轴上，不在采样点停车。"""
 
-    def __init__(self, start, parts):
+    def __init__(self, start, parts, *, guarded_transfer=False):
         self.nodes = [start, *parts]
         self.first, self.last = start.pose, parts[-1].pose
         self.length, self.angle = _error(self.first, self.last)
@@ -231,6 +274,8 @@ class _PathCheck:
         self.best = 0.
         self.last_joints = start.joints
         self.pending_at = None
+        self.drift_mm = 0.
+        self.drift_limit = 2*FEEDBACK_MM if guarded_transfer else FEEDBACK_MM + POS_TOL
 
     def _progress(self, pose):
         if self.rotating:
@@ -254,7 +299,7 @@ class _PathCheck:
         recheck = moving_at is not None and self.pending_at is None
         transient = False
         if distance > FEEDBACK_MM:
-            if not recheck or distance > FEEDBACK_MM + POS_TOL:
+            if not recheck or distance > self.drift_limit:
                 raise RuntimeError(f"机械臂偏离预检直线 {distance:.3f} mm。")
             transient = True
         if overshoot > self.tol:
@@ -284,6 +329,7 @@ class _PathCheck:
                 raise RuntimeError(f"第 {n} 关节偏离预检路径。")
         self.last_joints = point.joints
         self.pending_at = moving_at if transient else None
+        self.drift_mm = distance if distance > FEEDBACK_MM else 0.
         if transient:
             # 不让波动帧刷新前进距离或推进下一段；关节、姿态和限位仍逐帧检查。
             return self.best
@@ -531,11 +577,14 @@ class _MoveTiming:
         self.issued = None
         self.step(next_phase,reason,at=stop)
 
-    def finish(self, callback, error):
+    def finish(self, callback, error, warning=""):
         note = f"中止，{error}" if error is not None else ""
         if self.issued is not None:
             self.stopped(None,note,confirmed=False)
         self.step(None,outcome=note)
+        if warning:
+            label, start, end, detail = self.rows[-1]
+            self.rows[-1] = (label, start, end, "  ".join(filter(None, (detail, warning))))
         # 目标已到达或某个检查提前失败，后续步骤不填虚构的零耗时。
         labels = (self.ORIGIN, self.PROTECTION, self.STATUS, self.WAIT, self.MOTION, self.ARRIVAL)
         present = {r[0] for r in self.rows}
@@ -569,8 +618,12 @@ class Arm:
         self._planned_start = None
         self._executing = False
         self.verify_resume = None
+        self.before_departure = None
+        self.speed_ratio = None
         self._mode_read = None
         self.timing = self.timing_error = None
+        self._next_pick = self._pick = None
+        self.pick_warning = ""
         self._hand_lock = Lock()
         self._hand_pending = Event()
         self._hand_until = None
@@ -633,6 +686,7 @@ class Arm:
 
     def __exit__(self, kind, exc, tb):
         self._plan.clear()
+        self._next_pick = self._pick = None
         self._planned_start = None
         self._executing = False
         driver, self._driver, self._at = self._driver, None, None
@@ -650,12 +704,15 @@ class Arm:
     def _sample(self):
         self._check()
         point, idle, rate = self._driver.sample()
+        self.speed_ratio = rate
         _check_joints(point.joints, "实测")
         self._check()
         return point, idle, rate
 
     def _stationary(self):
         point, idle, rate = self._sample()
+        if self._pick:
+            self._pick.check(point.pose)
         if not idle or (self._at is not None and not point.measured_at(self._at)):
             raise RuntimeError("机械臂未停稳，或位置与已检查的路径起点不符。")
         # 即使编号相同，工具或用户坐标系的定义也可能被改写。
@@ -799,6 +856,7 @@ class Arm:
             driver.check_mode()
             return monotonic()
         self._mode_read = executor.submit(read)
+        return self._mode_read
 
     def use_route(self, route, *, verify=None):
         """只装入原预检队列。每次执行仍经过实时反馈、正解与控制器模式检查。"""
@@ -849,9 +907,40 @@ class Arm:
             raise ValueError("请指定末端和转腕速度。")
         self._speed = speed
 
+    def guard_pick_segment(self, *, floor_mm=None, vertical=False, arrival_floor=None,
+                           tip_floor=None, center_offset=None, hand_radius=None):
+        """只约束下一次 move，包含该段的暂停、恢复和到位复核。"""
+        if type(vertical) is not bool:
+            raise ValueError("抓球升降标志必须为布尔值。")
+        for floor in (floor_mm, arrival_floor, tip_floor):
+            if floor is not None and (isinstance(floor, bool) or not isinstance(floor, Real)
+                                      or not isfinite(floor)):
+                raise ValueError("抓球高度下限必须为有效毫米数。")
+        if tip_floor is not None or center_offset is not None or hand_radius is not None:
+            if tip_floor is None or center_offset is None or hand_radius is None:
+                raise ValueError("桌面保护需要同时提供指尖基准 Z、三指中心偏移和手部半径。")
+            try:
+                center_offset = tuple(center_offset)
+            except TypeError as exc:
+                raise ValueError("三指中心偏移必须为三个有效毫米数。") from exc
+            if (len(center_offset) != 3 or any(isinstance(x, bool) or not isinstance(x, Real)
+                                               or not isfinite(x) for x in center_offset)):
+                raise ValueError("三指中心偏移必须为三个有效毫米数。")
+            if (isinstance(hand_radius, bool) or not isinstance(hand_radius, Real)
+                    or not isfinite(hand_radius) or hand_radius <= 0):
+                raise ValueError("手部半径必须为有效正数。")
+        self._next_pick = _PickGuard(floor_mm, vertical, arrival_floor, tip_floor, center_offset, hand_radius)
+
+    def _confirm_pick_arrival(self, point):
+        if self._pick:
+            self._pick.arrived = True
+            self._pick.check(point.pose)
+
     def _execute(self, parts, timing=None, *, outbound=False):
         target = parts[-1]
         _check_joints(target.joints, "运动目标", reserve=True)
+        if self._pick:
+            self._pick.check(target.pose, target=True)
         if timing and self._hand_pending.is_set():
             timing.step(timing.PAUSE,"发令前等待手指恢复")
         self.wait_hand()
@@ -859,6 +948,7 @@ class Arm:
             timing.step(timing.ORIGIN)
         start, rate = self._stationary()
         if start.matches(target):
+            self._confirm_pick_arrival(start)
             self._at = target
             if timing:
                 timing.step(timing.ARRIVAL,"已在目标位置，未发令")
@@ -875,7 +965,9 @@ class Arm:
         start, rate = self._stationary()
         if timing:
             timing.step("装载预检和计算速度")
-        original = _PathCheck(self._at, parts)
+        transfer = (self._pick is not None and self._pick.floor_mm is not None
+                    and not self._pick.vertical and self._at.pose[:2] != target.pose[:2])
+        original = _PathCheck(self._at, parts, guarded_transfer=transfer)
         remaining = original
         while True:
             if self._hand_pending.is_set():
@@ -885,11 +977,13 @@ class Arm:
                 start, rate = self._stationary()
                 original.check(start)
                 if not start.matches(target):
-                    remaining = _PathCheck(start, self._remaining(start, target))
+                    remaining = _PathCheck(start, self._remaining(start, target),
+                                           guarded_transfer=transfer)
                     self._stationary()
                     if timing:
                         timing.step("恢复后计算速度")
             if start.matches(target):
+                self._confirm_pick_arrival(start)
                 self._at = target
                 if timing:
                     timing.step(timing.ARRIVAL,"复查已到位，未再发令")
@@ -928,6 +1022,13 @@ class Arm:
             self._check()
             if self._hand_pending.is_set():
                 continue
+            if self.before_departure is not None:
+                # 预检装载后仍可能暂停。只在第一条运动指令前复查，不在途中改道。
+                self.before_departure(rate)
+                self._check()
+                if self._hand_pending.is_set():
+                    continue
+                self.before_departure = None
             if timing:
                 # 表头保存面板设置，这里另记按本段升降、转腕和关节约束换算后的指令参数。
                 timing.note = (f"末端 {speed:g} mm/s，{linear_accel:g} mm/s²，"
@@ -945,14 +1046,27 @@ class Arm:
                     now = monotonic()
                     if now > deadline:
                         raise TimeoutError("机械臂在规定时间内未到位。")
+                    arrived = idle and (point.matches(target) or
+                                        (point.measured_at(target) and (busy or not start.measured_at(target))))
+                    # 已到位的空闲帧在发令循环外复核，避免向已停稳的机械臂重复发中止。
+                    if self._pick and not arrived:
+                        self._pick.check(point.pose)
                     moving_at = None if idle or self._hand_pending.is_set() else now
+                    # 恢复后同时检查原路径和剩余路径，两者共用一次复核机会。
+                    if remaining is not original and (remaining.pending_at is not None
+                                                      or original.pending_at is not None):
+                        moving_at = None
                     progress = remaining.check(point, moving_at=moving_at)
                     if remaining is not original:
                         original.check(point, moving_at=moving_at)
+                    if self._pick:
+                        drift = max(remaining.drift_mm, original.drift_mm)
+                        if drift:
+                            self._pick.drift_count += 1
+                            self._pick.peak_mm = max(self._pick.peak_mm, drift)
                     if timing:
                         timing.sample(sampled_at,progress,idle)
-                    if idle and (point.matches(target) or
-                                 (point.measured_at(target) and (busy or not start.measured_at(target)))):
+                    if arrived:
                         self._at = target
                         break
                     if self._hand_pending.is_set():
@@ -982,6 +1096,7 @@ class Arm:
                 # 已收到空闲且到达终点的反馈，此后复核失败也不能给空闲控制器发中止指令。
                 if timing:
                     timing.stopped(timing.ARRIVAL)
+                self._confirm_pick_arrival(point)
                 self._stationary()
                 return
             if idle and busy and idle_since is not None and now - idle_since >= SETTLE_SECONDS:
@@ -996,10 +1111,14 @@ class Arm:
             stopped, idle, _ = self._sample()
             if not idle:
                 raise RuntimeError("灵巧手通信暂停后机械臂未停稳，请使用现场急停。")
+            if self._pick:
+                self._pick.check(stopped.pose)
             original.check(stopped)
             self._at = stopped
 
     def move(self, pose, *, outbound=False):
+        self._pick, self._next_pick = self._next_pick, None
+        self.pick_warning = ""
         callback = self.timing
         self.timing_error = None
         timing = _MoveTiming() if callback is not None else None
@@ -1027,8 +1146,13 @@ class Arm:
             self._plan.clear()
             raise
         finally:
+            guard, self._pick = self._pick, None
+            if guard and guard.drift_count:
+                # 运动中只累计读数。停稳或中止后再写日志，界面也可在此时取走提示。
+                self.pick_warning = (f"轨迹短时偏离 {guard.drift_count} 次，"
+                                     f"最大 {guard.peak_mm:.3f} mm。")
             if timing:
                 try:
-                    timing.finish(callback,error)
+                    timing.finish(callback, error, self.pick_warning)
                 except Exception as exc:
                     self.timing_error = str(exc)

@@ -73,6 +73,25 @@ def _verify_model(net):
         raise ValueError("三球模型的类别顺序或检测设置与台面标定程序不一致。")
 
 
+def grid_geometry(table):
+    corners = np.asarray(table, dtype=float)[1:]
+    tl, tr, bl, br = corners
+    center = corners.mean(axis=0)
+    right = ((tr - tl) + (br - bl)) / 2
+    down = ((bl - tl) + (br - tr)) / 2
+    basis = np.column_stack((right, down))
+    if not np.isfinite(basis).all() or np.linalg.matrix_rank(basis) != 2:
+        raise ValueError("九宫格内交点不能确定行列方向。")
+    origin = center - 1.5 * (right + down)
+    to_cell = np.linalg.inv(basis)
+    rows, cols = np.indices((4, 4))
+    grid_mm = origin + cols[..., None] * right + rows[..., None] * down
+    residual = grid_mm[1:3, 1:3].reshape(4, 2) - corners
+    if np.linalg.norm(residual, axis=1).max() > GRID_TOLERANCE_MM:
+        raise ValueError("内交点与等间距九宫格不一致，请复核四个交点。")
+    return origin, to_cell, grid_mm
+
+
 class BallVision:
     def __init__(self, results_dir, model_path):
         self.session = Session(results_dir, verified_only=True)
@@ -94,21 +113,7 @@ class BallVision:
     def _build_grid(self):
         # 内角点在整张九宫格中的列、行坐标分别为 1 或 2。桌面已经过单应变换，
         # 因此在毫米平面上按列、行等间隔做仿射最小二乘拟合，保留纸张两向实测节距。
-        corners = np.asarray(self.session.table(), dtype=float)[1:]
-        tl, tr, bl, br = corners
-        center = corners.mean(axis=0)
-        right = ((tr - tl) + (br - bl)) / 2
-        down = ((bl - tl) + (br - tr)) / 2
-        basis = np.column_stack((right, down))
-        if not np.isfinite(basis).all() or np.linalg.matrix_rank(basis) != 2:
-            raise ValueError("九宫格内交点不能确定行列方向。")
-        self._origin = center - 1.5 * (right + down)
-        self._to_cell = np.linalg.inv(basis)
-        rows, cols = np.indices((4, 4))
-        self.grid_mm = self._origin + cols[..., None] * right + rows[..., None] * down
-        residual = self.grid_mm[1:3, 1:3].reshape(4, 2) - corners
-        if np.linalg.norm(residual, axis=1).max() > GRID_TOLERANCE_MM:
-            raise ValueError("内交点与等间距九宫格不一致，请复核四个交点。")
+        self._origin, self._to_cell, self.grid_mm = grid_geometry(self.session.table())
         # 棋盘格定义的原始矩阵目标单位为米。整张纸可超过棋盘边界，不能据此裁切。
         xy1 = np.concatenate((self.grid_mm / 1000, np.ones((4, 4, 1))), axis=2)
         uvw = xy1 @ np.linalg.inv(self.session.plane.h).T

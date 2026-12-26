@@ -6,7 +6,6 @@ if __name__ == "__main__":
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import ctypes
-from math import dist
 import os
 from pathlib import Path
 from queue import SimpleQueue
@@ -30,9 +29,10 @@ from PIL import Image, ImageTk
 from arm_motion import ArmConnection, MotionSpeed
 from pick_ready import Preparation
 from pick_settings import build_settings, read_speeds, settings_ready, settings_valid
-from ball_vision import BallVision, MAX_DRIFT_MM
+from ball_vision import BallVision
 from grip_motion import CLOSING_DRIVE
-from pick_auto import Automatic, ORDER, available
+from pick_score import ROUND_SECONDS
+from pick_auto import Automatic, Forecast, ORDER, available, same_positions, scene_positions
 from pick_log import RunLog
 from pick_offsets import Corrections, DEFAULTS, MAX_DOWN, MAX_RIGHT, Offset, load_offsets, save_offsets
 from pick_task import (BALLS, DIAMETER, FRESH, UnconfirmedReturn, Task, confirmed_over_limit, frame,
@@ -365,7 +365,8 @@ class Console:
         if load_offsets(self.directory) != self.offsets:
             raise ValueError("偏移设置已在外部变化，请关闭设置并重新读取。")
         if not isinstance(offsets, Corrections):
-            offsets = Corrections(offsets, self.offsets.camera_height_mm)
+            offsets = Corrections(offsets, self.offsets.camera_height_mm,
+                                  self.offsets.finger_yaw_deg, self.offsets.tip_floor_mm)
         save_offsets(self.directory, offsets)
         self.cancel_precheck(clear=True)
         height_changed = offsets.camera_height_mm != self.offsets.camera_height_mm
@@ -563,7 +564,7 @@ class Console:
             self.tip.config(text=self.link_note,fg=GOLD if self.link_note.startswith("通信暂停") else GREEN)
         else:
             hint = ("本轮球位已锁定，预览画面不会改变抓取目标。完成后重新识别。" if locked else
-                    "自动抓放按关节限位规划，不自动绕开旁球。请先确认整条路径无障碍。")
+                    "抓取前按邻球位置规划指缝和转腕方向。请确认路径上没有其他障碍。")
             self.tip.config(text=issue or hint,fg=GOLD if issue else MUTED)
 
     def record_home(self):
@@ -628,6 +629,7 @@ class Console:
                 except Exception as exc:
                     self.warning = f"自动预检    {exc}"
                 else:
+                    self.attempted = None
                     if self.warning.startswith("自动预检"):
                         self.warning = ""
         if (not self.stream or self.stream.done() or self.closing or self.stopping
@@ -657,28 +659,35 @@ class Console:
         if not names:
             self.prep_note.config(text=summary,fg=GOLD if self.device_issue else MUTED)
             return
-        if all(k in self.routes and self.routes[k].covers(scene.balls[k]) for k in names):
+        if isinstance(self.routes,Forecast) and self.routes.speeds != self.speeds()[:2]:
+            self.routes = {}
+            self.attempted = None
+        if ((isinstance(self.routes,Forecast) and same_positions(self.routes.positions,scene))
+                or all(k in self.routes and self.routes[k].covers_scene(scene) for k in names)):
             if ready:
-                self.prep_note.config(text=f"抓取准备就绪  ·  已预检 {len(names)} 个球",fg=GREEN)
+                note = f"抓取准备就绪  ·  已预检 {len(names)} 个球"
+                if isinstance(self.routes,Forecast):
+                    first = len(self.routes)
+                    note = f"已预检  ·  {first} 个球可先抓，共 {len(names)} 个球"
+                self.prep_note.config(text=note,fg=GREEN)
             else:
                 self.prep_note.config(text=summary,fg=GOLD if self.device_issue else BLUE)
             return
-        points = {k:(scene.balls[k].cell, scene.balls[k].table_xy) for k in names}
-        if self.attempted and self.attempted.keys() == points.keys() and all(
-                self.attempted[k][0] == cell and dist(self.attempted[k][1],xy)<MAX_DRIFT_MM
-                for k,(cell,xy) in points.items()):
+        if self.attempted and same_positions(self.attempted, scene):
             self.prep_note.config(text="预检未通过  ·  点击自动抓取时复核",fg=GOLD)
             return
-        self.attempted = points
+        self.attempted = scene_positions(scene)
         home, vision, profiles = self.data
         self.prep_cancel = Event()
         task = Automatic(self.directory, home, vision.session, profiles, self.speeds(),
                          self.prep_cancel, lambda _:None, lambda:self.scene, connection=self.connection,
                          offsets=self.offsets, standby=self.standby)
         self.prep_note.config(text=f"正在预检 {len(names)} 个球的往返路径",fg=BLUE)
+        self.prep_task = task
         self.preparing = self.pool.submit(task.prepare, scene, self.routes)
 
     def begin(self, key):
+        deadline = monotonic() + ROUND_SECONDS
         clicked = perf_counter()
         if self.job or self.closing or self.stopping or not self.ready.get() or not self.data:
             return
@@ -712,6 +721,7 @@ class Console:
         self.failed=False
         pending = None
         if auto and self.preparing is not None and not self.prep_cancel.is_set():
+            self.prep_task.deadline = deadline
             pending, self.preparing = self.preparing, None
             self.cancel = self.prep_cancel
         else:
@@ -720,7 +730,7 @@ class Console:
                 self.cancel_precheck()
         self.last_ui=monotonic()
         self.warning=self.link_note=""
-        self.route_note=("自动抓取    棒球 → 网球 → 乒乓球    ·    每轮回位后复查九宫格" if auto else
+        self.route_note=("自动抓取    ·    按球位和剩余时间选序" if auto else
                          f"{BALLS[key]}   ·   第 {selected.cell} 格   ·   {horizontal(self.offsets[key].right(selected.cell))}"
                          f"   ·   抓取 Z {pick_z(profiles,key,self.offsets):.3f} mm     下降抓取  →  抬起  →  回位放球"
                          if key else "回到初始位置    ·    保持当前三指开合")
@@ -736,6 +746,7 @@ class Console:
                   offsets=self.offsets,log=self.active_log,standby=self.standby)
         if auto:
             self.prep_note.config(text="本轮自动抓取中  ·  Esc 停止",fg=BLUE)
+            task.deadline = self.auto_deadline = deadline
             self.job=self.pool.submit(task.automatic,self.routes,pending)
         else:
             self.job=(self.pool.submit(task.pick,key,selected) if key else self.pool.submit(task.home_only))
@@ -832,7 +843,9 @@ class Console:
                     self.link_note=""
                     self.state.config(text=obj,fg=RED)
                 elif not self.cancel.is_set():
-                    if obj.startswith(("通信暂停","通信恢复")):
+                    if obj.startswith("自动选序"):
+                        self.route_note=obj
+                    elif obj.startswith(("通信暂停","通信恢复")):
                         self.link_note=obj
                     else:
                         if self.link_note.startswith("通信恢复"):
@@ -849,6 +862,7 @@ class Console:
                 self.state.config(text=f"已中止    {exc}",fg=RED)
             self.fixed_positions=None
             self.link_note=self.route_note=""
+            self.auto_deadline = None
             self.job=None
             self.active_log=None
             self.attempted=None

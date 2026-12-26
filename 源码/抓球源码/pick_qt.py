@@ -7,6 +7,7 @@ import ctypes
 import os
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from functools import cache
 from pathlib import Path
 from queue import SimpleQueue
@@ -227,6 +228,10 @@ class Console(original.Console):
             _, name, cell = self.active_log.info[:3]
             route = (f"{name}   ·   第 {cell} 格    下降抓取  →  抬起  →  回位放球"
                      if name else self.route_note)
+            deadline = getattr(self,"auto_deadline",None)
+            if deadline is not None:
+                remaining = max(0.,deadline-original.monotonic())
+                route = f"剩余 {remaining:.0f} 秒    ·    {route}"
         result["route"] = dict(result["route"], text=route)
         if self.offsets is None:
             result["meta"] = dict(result["meta"], text="更多设置读取失败")
@@ -364,6 +369,20 @@ class Dashboard(QObject):
     def numbers(item):
         return [f"{n:g}" for n in (*item.right_mm,item.down_mm,item.close_max_lead)]
 
+    @staticmethod
+    def optional_text(value):
+        # 不因打开后直接保存而截短原有数值，也不向输入框填入科学记数法。
+        return "" if value is None else format(Decimal(str(value)), "f").removesuffix(".0")
+
+    @staticmethod
+    def optional_value(text, label):
+        text = text.strip()
+        if not text:
+            return None
+        if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", text):
+            raise ValueError(f"{label}请填数字或留空。")
+        return float(text)
+
     def open_editor(self):
         c = self.console
         if c.job or c.stopping or c.closing or not c.data:
@@ -373,6 +392,8 @@ class Dashboard(QObject):
         self.draft = {key:self.numbers(item) for key,item in c.offsets.items()}
         settings = c.offsets if isinstance(c.offsets, Corrections) else Corrections(c.offsets)
         self.camera_text = f"{settings.camera_height_mm:.1f}".removesuffix(".0")
+        self.yaw_text = self.optional_text(settings.finger_yaw_deg)
+        self.floor_text = self.optional_text(settings.tip_floor_mm)
         self.selected = "baseball"
         self.preview()
 
@@ -389,6 +410,16 @@ class Dashboard(QObject):
     @Slot(str)
     def cameraHeight(self, value):
         self.camera_text = value
+        self.preview()
+
+    @Slot(str)
+    def fingerYaw(self, value):
+        self.yaw_text = value
+        self.preview()
+
+    @Slot(str)
+    def tipFloor(self, value):
+        self.floor_text = value
         self.preview()
 
     @Slot(str)
@@ -425,15 +456,26 @@ class Dashboard(QObject):
                 items[key] = item
             except ValueError as exc:
                 error = error or f"{original.BALLS[key]}  {exc}"
+        settings = None
+        if not error:
+            try:
+                settings = Corrections(items, height,
+                                       self.optional_value(self.yaw_text, "单指安装角"),
+                                       self.optional_value(self.floor_text, "指尖基准 Z"))
+            except ValueError as exc:
+                error = str(exc)
         key = self.selected
         z = f"{original.pick_z(self.console.data[2],key,items):.3f} mm" if key in items else "—"
         self._editor = dict(active=True,key=key,fields=self.draft[key][:10],z=z,error=error,
                             cameraHeight=self.camera_text,
+                            fingerYaw=self.yaw_text, tipFloor=self.floor_text,
+                            estimated=(original.DEFAULTS.finger_yaw_deg is not None
+                                       or original.DEFAULTS.tip_floor_mm is not None),
                             closeMaxLead=self.draft[key][10],
                             leadRange=f"{MIN_CLOSE_LEAD:g}° – {MAX_CLOSE_LEAD:g}°，步长 {STEP_DEG:g}°",
                             limits=f"水平 ±{original.MAX_RIGHT} mm，高度下调 ±{original.MAX_DOWN} mm")
         self.editorChanged.emit()
-        return None if error else Corrections(items, height)
+        return settings
 
     @Slot()
     def commit(self):
