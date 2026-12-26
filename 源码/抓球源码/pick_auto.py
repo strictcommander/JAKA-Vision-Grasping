@@ -160,6 +160,8 @@ class Checks:
         self.task._check_time()
         key = tuple(poses)
         if key not in self.checked:
+            if self.task.progress is not None:
+                self.task._progress(self.done, f"核对{self.label}往返路线")
             self.arm.preflight(key,home_end=home_end)
             self.checked[key] = self.arm.take_route()
         self.path = self.checked[key]
@@ -178,6 +180,13 @@ class Automatic(Task):
     ahead = None
     deadline = None
     _cancel_prediction = None
+    progress = None
+    _ball_count = 0
+
+    def _progress(self, done, label):
+        if self.progress is not None:
+            # 确认现场、逐球路线、张手、最后复核。只有完成的步骤才计入进度。
+            self.progress(done,self._ball_count+3,label)
 
     def _check_time(self):
         if self.stop.is_set() or (self._cancel_prediction is not None and self._cancel_prediction.is_set()):
@@ -194,15 +203,25 @@ class Automatic(Task):
         self._finish_ahead()
         # 用出发前最后一帧预测移走本球后的现场。抓空时实景仍有本球，不能沿用。
         view = replace(scene,frame=None,balls={k:v for k,v in scene.balls.items() if k!=name})
-        if not in_grid(view) or book.matches(arm,view):
+        left = frozenset(in_grid(view))
+        if not left:
+            return
+        if book.compatible(arm,view) and any((left,ball) in book.paths for ball in left):
+            if self.log is not None:
+                self.log.event("下一球路线已就绪","已预检移走本球后的完整往返，松手后复核球位")
+            return
+        if book.matches(arm,view):
             return
         future = copy(self)
         future.first_only = True
         future.ahead = future.standby = future.connection = future.log = None
-        future.camera = future.report = None
+        future.camera = future.report = future.progress = None
+        tried = frozenset(getattr(self,"_tried",())) & left
+        if tried == left:
+            tried = frozenset()
         def calculate(planner):
             future._cancel_prediction = planner.cancel
-            return future._forecast(planner,view,{})
+            return future._forecast(planner,view,{},tried)
         arm.start_prediction(pool,calculate)
         self.ahead = arm,scene_positions(view),(self.outbound_speed,self.return_speed,self.grip_speed)
         if self.log is not None:
@@ -216,7 +235,9 @@ class Automatic(Task):
                  and speeds == (self.outbound_speed,self.return_speed,self.grip_speed))
         finished = arm.prediction.done()
         if valid and not finished:
-            self.report("复核完成，正在算完下一球的六轴路线")
+            self.report("球位复核通过，正在完成下一球六轴预检")
+            if self.log is not None:
+                self.log.event("下一球仍在预检","球位复核通过，沿用已有计算进度")
         book = arm.finish_prediction(accept=valid)
         if book is not None and not book.compatible(arm,scene):
             book = None
@@ -283,6 +304,9 @@ class Automatic(Task):
                         if enough(book):
                             return book
                         try:
+                            if self.progress is not None:
+                                checks.done = 1 + self._ball_count - len(left)
+                                checks.label = f"{BALLS[name]} · {view.balls[name].cell} 格"
                             plan = next(steps)
                         except (Blocked,Unreachable) as exc:
                             del searches[name]
@@ -322,8 +346,28 @@ class Automatic(Task):
                     return book
             return self._forecast(arm,scene,previous)
 
+    def _complete_order(self, arm, scene, book):
+        """按预计移球顺序只补齐选中的往返，不枚举已无需执行的排列。"""
+        view = scene
+        while len(names := in_grid(view)) > 1:
+            self._check_time()
+            order = book.schedule(self,names,ROUND_SECONDS,arm.speed_ratio).order
+            if not order:
+                raise Blocked("在两分钟内未找到下一球的可执行路线。")
+            removed = order[0]
+            view = replace(view,frame=None,balls={k:v for k,v in view.balls.items() if k!=removed})
+            left = frozenset(in_grid(view))
+            if book.compatible(arm,view) and any((left,n) in book.paths for n in left):
+                continue
+            self._progress(1+self._ball_count-len(left),f"{BALLS[removed]}已通过，计算下一球")
+            self.report(f"运动前检查    正在预检移走{BALLS[removed]}后的 {len(left)} 颗球")
+            part = self._forecast(arm,view,{})
+            book.paths.update(part.paths)
+            book.failures.update(part.failures)
+        return book
+
     def check_before_motion(self, routes, preparing=None):
-        """只供用户主动点击。先验首条往返，再在初始位张手，绝不装载或执行机械臂路径。"""
+        """只供用户主动点击。在初始位核对选定顺序和张手，不装载或执行运动。"""
         if not self.standby or not self.standby.status()[1]:
             raise ValueError("请确认设备连接并回到初始位置。")
         self.first_only = True
@@ -334,12 +378,15 @@ class Automatic(Task):
             scene,names = self.inspect(BoardCheck(0.))
             if not names:
                 raise ValueError("九宫格内没有稳定识别的球。")
+            self._ball_count = len(names)
+            self._progress(0,"确认球位和机械臂初始位")
             if isinstance(routes,Forecast) and not same_positions(routes.positions,scene):
                 routes = {}
             with Arm(self.home,self.stop,speed=self.outbound_speed,connection=self.connection) as arm:
                 self._at_home(arm)
                 if not arm.watchdog_ready:
                     raise ValueError("原机械臂连接已失效，请重新读取。")
+                self._progress(1,"计算首球路线")
                 book = self._forecast(arm,scene,routes)
 
                 def verify():
@@ -354,12 +401,17 @@ class Automatic(Task):
 
                 arm.check_mode()
                 verify()
+                self._complete_order(arm,scene,book)
+                verify()
+                self._progress(len(names)+1,f"{len(names)} 颗球路线已核对，正在张手")
                 self.report("正在张开三指，机械臂保持不动。")
                 self.standby.hand.prepare_open(self.stop)
+                self._progress(len(names)+2,"三指已张开，复核现场")
                 verify()
                 if not self.standby.hand.opened():
                     raise ValueError("三指未保持张开，请重新读取。")
-                note.append("首球往返已核对，三指已张开")
+                self._progress(len(names)+3,"检查通过")
+                note.append(f"已核对 {len(book.paths)} 条往返，三指已张开")
                 return book
 
     def automatic(self, routes, preparing=None):
@@ -577,6 +629,7 @@ class Automatic(Task):
                     raise ChangedBeforeDeparture
                 self._departure_target = visible(latest,name)
                 _check_drop(self.session,self.home,latest.balls,name)
+                self._tried = frozenset(tried)
                 self._start_ahead(pool,latest,name,book,arm)
                 if self.ahead is not None:
                     hand.service_prediction = arm.service_prediction

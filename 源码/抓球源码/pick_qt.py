@@ -237,6 +237,8 @@ class Console(original.Console):
         result["route"] = dict(result["route"], text=route)
         if self.offsets is None:
             result["meta"] = dict(result["meta"], text="更多设置读取失败")
+        done,total,label = self.check_progress
+        result["precheck"] = dict(active=self.checking,done=done,total=total,label=label)
         result["ready"] = self.ready.get()
         result["cameraOn"] = self.shown is not None
         result["closing"] = self.closing

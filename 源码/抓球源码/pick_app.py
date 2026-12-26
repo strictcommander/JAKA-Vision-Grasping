@@ -81,6 +81,7 @@ def open_data(root, model):
 class Console:
     standby = cleaning = None
     checking = False
+    check_progress = (0,0,"")
     checked_speeds = None
     pending_height = None
     device_issue = release_error = ""
@@ -697,6 +698,8 @@ class Console:
                          self.prep_cancel, lambda _:None, lambda:self.scene, connection=self.connection,
                          offsets=self.offsets, standby=self.standby)
         self.prep_note.config(text=f"正在预检 {len(names)} 个球的往返路径",fg=BLUE)
+        # 待机先拿到可执行首球。运动前检查只补齐所选顺序，其余现场变化在抓放期间并行计算。
+        task.first_only = True
         self.prep_task = task
         self.preparing = self.pool.submit(task.prepare, scene, self.routes)
 
@@ -793,7 +796,9 @@ class Console:
                   self.cancel,self.report,lambda:self.scene,connection=self.connection,lock_view=self.lock_view,
                   offsets=self.offsets,log=self.active_log,standby=self.standby)
         if checking:
-            self.prep_note.config(text="正在检查首球路线和三指  ·  Esc 停止",fg=BLUE)
+            self.check_progress = (0,0,"接收首球预检" if pending is not None else "确认现场")
+            task.progress = lambda done,total,label: self.events.put(("check_progress",(done,total,label)))
+            self.prep_note.config(text="检查时会张开三指，机械臂不动  ·  Esc 停止",fg=BLUE)
             self.auto_deadline = None
             self.check_speeds = speeds
             self.job=self.pool.submit(task.check_before_motion,self.routes,pending)
@@ -897,7 +902,12 @@ class Console:
                     self.link_note=""
                     self.state.config(text=obj,fg=RED)
                 elif not self.cancel.is_set():
-                    if obj.startswith("自动选序"):
+                    if kind=="check_progress":
+                        if self.checking:
+                            self.check_progress=obj
+                            done,total,label=obj
+                            self.state.config(text=f"运动前检查    {done}/{total}    {label}",fg=BLUE)
+                    elif obj.startswith("自动选序"):
                         self.route_note=obj
                     elif obj.startswith(("通信暂停","通信恢复")):
                         self.link_note=obj
@@ -934,7 +944,7 @@ class Console:
             self.active_log=None
             self.attempted=None
             if self.checked_speeds is not None:
-                self.prep_note.config(text="首球路线已就绪  ·  可点击自动抓取",fg=GREEN)
+                self.prep_note.config(text="全部路线已就绪  ·  可点击自动抓取",fg=GREEN)
             else:
                 self.prep_note.config(text="等待球位稳定",fg=MUTED)
             if not self.checking and self.standby and not self.closing and not self.stopping and not self.failed:

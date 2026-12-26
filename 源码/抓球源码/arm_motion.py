@@ -290,9 +290,9 @@ class _PathCheck:
             return 0.
         return sum((x-y)*d for x,y,d in zip(pose,self.first,self.direction))/self.length
 
-    def check(self, point, *, moving_at=None):
-        at = self._progress(point.pose)
-        distance = _segment_distance(self.first, self.last, point.pose)
+    def _check_pose(self, pose, moving_at=None):
+        at = self._progress(pose)
+        distance = _segment_distance(self.first, self.last, pose)
         reverse, overshoot = self.best-at, at-self.size
         allowance = ROT_TOL if self.rotating else POS_TOL
         unit = "°" if self.rotating else " mm"
@@ -317,31 +317,62 @@ class _PathCheck:
         fraction = min(1., max(0., at/self.size)) if self.size else 1.
         if self.rotating:
             xyz = tuple(x+fraction*d for x,d in zip(self.first, self.direction))
-            if dist(xyz, point.pose[:3]) > max(FEEDBACK_MM, distance) + 1e-9:
+            if dist(xyz, pose[:3]) > max(FEEDBACK_MM, distance) + 1e-9:
                 raise RuntimeError("机械臂平移与转腕进度不一致。")
         expected = self.rotation @ cv2.Rodrigues(self.rv*fraction)[0]
-        actual = _rotation(point.pose[3:])
+        actual = _rotation(pose[3:])
         residual = cv2.Rodrigues(expected.T @ actual)[0]
         if degrees(float((residual*residual).sum())**.5) > FEEDBACK_DEG:
             raise RuntimeError("手腕偏离预检姿态。")
-        # TCP 与关节由 SDK 分次读取。检查当前位置所属采样段的关节包络。
-        i = min(len(self.nodes)-1, max(1,bisect_left(self.positions, at)))
+        return at, distance, transient
+
+    def _envelope_error(self, i, joints):
         left, right = self.nodes[i-1].joints, self.nodes[i].joints
-        for n,(v,a,b) in enumerate(zip(point.joints,left,right),1):
-            prior = self.last_joints[n-1]
+        for n,(v,a,b) in enumerate(zip(joints,left,right),1):
+            low, high = min(a,b)-FEEDBACK_JOINT, max(a,b)+FEEDBACK_JOINT
+            if not low <= v <= high:
+                return (f"第 {n} 关节偏离预检路径。实测 {v:.5f}°，第 {i} 段允许 "
+                        f"{low:.5f}° 至 {high:.5f}°，超出 {max(low-v,v-high):.5f}°。")
+        return None
+
+    def check(self, point, *, moving_at=None, align=None):
+        at, distance, transient = self._check_pose(point.pose, moving_at)
+        for n,(v,prior) in enumerate(zip(point.joints,self.last_joints),1):
             if abs(v) > MOTION_LIMITS[n-1] - JOINT_TOL and abs(v) > abs(prior):
                 raise RuntimeError(f"第 {n} 关节继续靠近软限位。")
-            if not min(a,b)-FEEDBACK_JOINT <= v <= max(a,b)+FEEDBACK_JOINT:
-                raise RuntimeError(f"第 {n} 关节偏离预检路径。")
+        i = min(len(self.nodes)-1, max(1,bisect_left(self.positions, at)))
+        error = self._envelope_error(i,point.joints)
+        end = at
+        if error:
+            # TCP 先于关节读取。只核实一次是否恰好跨过一个采样分界，六轴必须同属下一段。
+            if (align is None or moving_at is None or self.pending_at is not None
+                    or transient or distance > FEEDBACK_MM or at < self.best
+                    or i+1 >= len(self.nodes) or self._envelope_error(i+1,point.joints)):
+                raise RuntimeError(error)
+            try:
+                joint_pose, later = align(point.joints)
+                middle, _, _ = self._check_pose(joint_pose)
+                end, _, _ = self._check_pose(later)
+                if not (at < middle < end and self.positions[i] < middle <= self.positions[i+1]):
+                    raise RuntimeError("两次实测工具位姿与关节正解未能确认跨段。")
+            except TimeoutError as exc:
+                raise TimeoutError(f"{error} {exc}") from exc
+            except RuntimeError as exc:
+                raise RuntimeError(f"{error} {exc}") from exc
         self.last_joints = point.joints
         self.drift_mm = distance if distance > FEEDBACK_MM else 0.
         self.require_recovery = transient
         self.pending_at = moving_at if transient or self.drift_mm else None
+        if error:
+            # 复核后立即读下一帧完整状态，不在这里插入等待或后台预检。
+            self.pending_at = monotonic()
         if transient:
             # 须恢复的异常帧不能刷新前进距离。抓球允许范围内的侧偏仍按投影计进度。
             return self.best
-        self.best = max(at,self.best)
-        return self.best
+        # 运动计时报首帧的实测进度，反向保护采用已经核实的最新进度。
+        progress = max(at,self.best)
+        self.best = max(end,self.best)
+        return progress
 
 
 class _Controller:
@@ -401,6 +432,9 @@ class _Controller:
         if stat.enabled != 1:
             raise RuntimeError("机械臂未使能。")
 
+    def actual_tcp(self):
+        return self._read("get_actual_tcp_position", _Vector).unpack(3)
+
     def sample(self):
         self._status()
         if self._read("get_program_state", C.c_int).value or self._read("is_in_drag_mode", C.c_int).value:
@@ -419,7 +453,8 @@ class _Controller:
         if (motion.inpos not in (0, 1) or motion.queue_full or motion.queue not in (0, 1)
                 or motion.active_queue not in (0, 1)):
             raise RuntimeError("机械臂运动队列异常。")
-        pose = self._read("get_actual_tcp_position", _Vector).unpack(3)
+        self.tcp_since = monotonic()
+        pose = self.actual_tcp()
         joints = self._read("get_actual_joint_position", _Vector).unpack()
         return _Point(pose, joints), motion.idle(), rate
 
@@ -1075,6 +1110,26 @@ class Arm(_Kinematics):
             self._pick.arrived = True
             self._pick.check(point.pose)
 
+    def _align_feedback(self, joints, deadline):
+        # SDK 的全状态接口已弃用。用原样读到的六轴正解，前后各有一次独立实测 TCP。
+        def guard():
+            self._check()
+            if self._hand_pending.is_set():
+                raise RuntimeError("灵巧手通信暂停，无法核对关节反馈。")
+            now = monotonic()
+            if now > deadline:
+                raise TimeoutError("机械臂在规定时间内未到位。")
+            if now-self._driver.tcp_since > TRANSIENT_SECONDS:
+                raise TimeoutError(f"关节与工具位姿复核超过 {TRANSIENT_SECONDS*1000:g} ms。")
+        guard()
+        joint_pose = self._driver.forward(joints)
+        guard()
+        self._pick.check(joint_pose)
+        later = self._driver.actual_tcp()
+        guard()
+        self._pick.check(later)
+        return joint_pose, later
+
     def _execute(self, parts, timing=None, *, outbound=False):
         target = parts[-1]
         _check_joints(target.joints, "运动目标", reserve=True)
@@ -1191,6 +1246,9 @@ class Arm(_Kinematics):
                 self._driver.start(target.pose, speed, wrist, linear_accel, wrist_accel)
                 busy = False
                 idle_since = None
+                align = None
+                if self._pick and remaining is original:
+                    align = lambda joints: self._align_feedback(joints, deadline)
                 while True:
                     point, idle, _ = self._sample()
                     if timing:
@@ -1207,7 +1265,7 @@ class Arm(_Kinematics):
                     # 恢复后两条路径共用一次反向或非抓球波动的复核机会。
                     if remaining is not original and (remaining.require_recovery or original.require_recovery):
                         moving_at = None
-                    progress = remaining.check(point, moving_at=moving_at)
+                    progress = remaining.check(point, moving_at=moving_at, align=align)
                     if remaining is not original:
                         original.check(point, moving_at=moving_at)
                     if self._pick:

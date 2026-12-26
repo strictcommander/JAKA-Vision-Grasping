@@ -41,9 +41,42 @@ Plate {
         Item {width:1; height:2}
         Type {
             objectName:"precheckNotice"
+            visible:!side.dataView.precheck.active
             width:parent.width; wrapMode:Text.Wrap
             font.pixelSize:14; font.weight:560; color:"#80510d"
             text:"运动前检查会张开三指，机械臂不动"
+        }
+        Item {
+            id: progress
+            property var step: side.dataView.precheck
+            visible:step.active
+            objectName:"checkProgress"
+            width:parent.width; height:28
+            Accessible.role:Accessible.ProgressBar
+            Accessible.name:caption.text + " " + counter.text
+            Type {
+                id:caption; objectName:"checkCaption"
+                anchors {left:parent.left; right:counter.left; rightMargin:6}
+                height:20; font.pixelSize:14; font.weight:560; color:"#174779"
+                fontSizeMode:Text.HorizontalFit; minimumPixelSize:11
+                text:progress.step.label
+            }
+            Type {
+                id:counter; anchors.right:parent.right
+                objectName:"checkCount"
+                height:20; font.pixelSize:13; font.weight:600; color:"#1763b5"
+                text:progress.step.total ? progress.step.done+" / "+progress.step.total : "准备中"
+            }
+            Rectangle {
+                width:parent.width; height:5; radius:2.5
+                anchors.bottom:parent.bottom; color:"#251a578b"
+                Rectangle {
+                    objectName:"checkBar"; height:parent.height; radius:parent.radius
+                    width:progress.step.total ? parent.width*progress.step.done/progress.step.total : 0
+                    color:"#1174dd"
+                    Behavior on width {NumberAnimation {duration:140; easing.type:Easing.OutCubic}}
+                }
+            }
         }
         Row {
             width:parent.width; spacing:10
