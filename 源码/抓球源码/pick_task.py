@@ -246,7 +246,6 @@ class Plan:
     back: tuple = ()
     shift_mm: float = 0.
     geometry: GraspSpace | None = field(default=None, compare=False, repr=False)
-    through: tuple | None = None
 
     def outbound(self):
         return (*self.via, self.hover)
@@ -256,17 +255,6 @@ class Plan:
 
     def points(self):
         return (*self.outbound(), self.pick, *self.inbound())
-
-    def moves(self, *, returning):
-        # 原地升降、抓放点均独立停稳。直返回程中不含去程的转腕点。
-        points = self.inbound() if returning else self.outbound()
-        via = None
-        for pose in points:
-            if pose == self.through:
-                via = pose
-                continue
-            yield pose, via
-            via = None
 
 
 def confirmed_over_limit(transform):
@@ -664,10 +652,7 @@ def _center_steps(arm,session,profiles,name,target,grasp_xy,preview,space,
                         continue
                     if not _screen(arm,lift,raised):
                         continue
-                through = None
-                if len(points) == 3 and space.blend_tolerance(*points) > 0.:
-                    through = points[1]
-                selected = replace(plan,back=route,shift_mm=shift_mm,geometry=space,through=through)
+                selected = replace(plan,back=route,shift_mm=shift_mm,geometry=space)
                 # 按用时逐一预检，执行和自动计时共用通过的整条路线。
                 arm.preflight(selected.points(),home_end=True)
                 yield selected
@@ -728,18 +713,12 @@ class Task:
         self.log.finish(status, str(result))
         return result
 
-    def _move(self, arm, pose, name, *, outbound=False, via=None):
+    def _move(self, arm, pose, name, *, outbound=False):
         # 不额外查询控制器。记录这次下发的目标和从调用到返回的时间。
-        note = "目标 XYZ (mm)  %.3f / %.3f / %.3f    姿态 (°)  %.2f / %.2f / %.2f" % tuple(pose)
-        if via is not None:
-            note += "    连续经过转腕点 XYZ (mm)  %.3f / %.3f / %.3f" % via[:3]
-        self._step(name, note)
+        self._step(name, "目标 XYZ (mm)  %.3f / %.3f / %.3f    姿态 (°)  %.2f / %.2f / %.2f" % tuple(pose))
         if self.log is not None:
             arm.timing = self.log.motion
-        if via is None:
-            arm.move(pose, outbound=outbound)
-        else:
-            arm.move(pose, outbound=outbound, via=via)
+        arm.move(pose, outbound=outbound)
 
     def _guard_segment(self, arm, name, plan, **limits):
         table = tip_limit(name,self.offsets)
@@ -834,7 +813,7 @@ class Task:
 
         # 执行出发前已经逐段核准的回程，保持当前会话和持球检查。
         arm.set_speed(self.return_speed)
-        for i,(pose,via) in enumerate(plan.moves(returning=True)):
+        for i,pose in enumerate(plan.inbound()):
             self._step("回程前复核")
             self.check()
             hand.check_hold()
@@ -851,7 +830,7 @@ class Task:
                     self._guard_segment(arm,name,plan,floor_mm=floor)
                     title = "按预检路线返回，同步恢复初始高度和姿态"
             self.report(f"{tag}   {title}")
-            self._move(arm, pose, "垂直抬起" if i == 0 else "回程移动", via=via)
+            self._move(arm, pose, "垂直抬起" if i == 0 else "回程移动")
         self._step("核对回位与持球状态")
         self.check()
         hand.check_hold()
@@ -879,7 +858,7 @@ class Task:
             back = plan.inbound()
             stages = len(back)-1-int(plan.home[2] < floor+TRAVEL_RESERVE)
             self.log.event("回程规划",f"提起至 Z {back[0][2]:.3f} mm，横移 {stages} 段")
-        for i,(pose,via) in enumerate(plan.moves(returning=False)):
+        for i,pose in enumerate(plan.outbound()):
             self.check()
             lifting = i == 0 and plan.home[2] < floor + TRAVEL_RESERVE
             if lifting:
@@ -890,7 +869,7 @@ class Task:
             else:
                 self._guard_segment(arm,name,plan,floor_mm=floor)
                 self.report(f"{tag}   前往{BALLS[name]}上方，{note}")
-            self._move(arm, pose, "原地升高" if lifting else "去程移动", outbound=not lifting, via=via)
+            self._move(arm, pose, "原地升高" if lifting else "去程移动", outbound=not lifting)
             self._step("去程复核" if pose != plan.hover else "下降前复核")
         arm.wait_hand()
         self.check()
