@@ -25,6 +25,7 @@ import PySide6.QtSvg
 import pick_app as original
 import pick_settings as ps
 from ball_vision import check_camera_height
+from grip_motion import MIN_CLOSE_LEAD, MAX_CLOSE_LEAD, STEP_DEG
 from pick_offsets import Corrections
 
 QML = Path(__file__).resolve().parent / "qml"
@@ -361,7 +362,7 @@ class Dashboard(QObject):
 
     @staticmethod
     def numbers(item):
-        return [f"{n:g}" for n in (*item.right_mm,item.down_mm)]
+        return [f"{n:g}" for n in (*item.right_mm,item.down_mm,item.close_max_lead)]
 
     def open_editor(self):
         c = self.console
@@ -390,6 +391,11 @@ class Dashboard(QObject):
         self.camera_text = value
         self.preview()
 
+    @Slot(str)
+    def closeMaxLead(self, value):
+        self.draft[self.selected][10] = value
+        self.preview()
+
     @Slot()
     def resetOffsets(self):
         self.draft[self.selected] = self.numbers(original.DEFAULTS[self.selected])
@@ -404,13 +410,16 @@ class Dashboard(QObject):
         except ValueError as exc:
             error = str(exc)
         for key,fields in self.draft.items():
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]?)?", fields[10].strip()):
+                error = error or f"{original.BALLS[key]}的手指跟随偏差请填角度，最多一位小数。"
+                continue
             try:
                 values = [float(text) for text in fields]
             except ValueError:
                 error = error or f"{original.BALLS[key]}的九格和高度都需要填写数字。"
                 continue
             try:
-                item = original.Offset(tuple(values[:9]),values[9])
+                item = original.Offset(tuple(values[:9]),values[9],values[10])
                 if self.console.data[2][key].z_mm-item.down_mm <= 0:
                     raise ValueError("抓取 Z 必须大于零。")
                 items[key] = item
@@ -418,8 +427,10 @@ class Dashboard(QObject):
                 error = error or f"{original.BALLS[key]}  {exc}"
         key = self.selected
         z = f"{original.pick_z(self.console.data[2],key,items):.3f} mm" if key in items else "—"
-        self._editor = dict(active=True,key=key,fields=list(self.draft[key]),z=z,error=error,
+        self._editor = dict(active=True,key=key,fields=self.draft[key][:10],z=z,error=error,
                             cameraHeight=self.camera_text,
+                            closeMaxLead=self.draft[key][10],
+                            leadRange=f"{MIN_CLOSE_LEAD:g}° – {MAX_CLOSE_LEAD:g}°，步长 {STEP_DEG:g}°",
                             limits=f"水平 ±{original.MAX_RIGHT} mm，高度下调 ±{original.MAX_DOWN} mm")
         self.editorChanged.emit()
         return None if error else Corrections(items, height)

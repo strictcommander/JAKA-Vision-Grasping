@@ -21,7 +21,7 @@ FocusScope {
             const items = [cameraField.input, tabs]
             for (let i = 0; i < cells.count; ++i)
                 items.push(cells.itemAt(i).input)
-            items.push(heightField.input, reset, cancel)
+            items.push(heightField.input, leadField.input, reset, cancel)
             if (save.enabled)
                 items.push(save)
             const backwards = event.key === Qt.Key_Backtab || !!(event.modifiers & Qt.ShiftModifier)
@@ -64,6 +64,7 @@ FocusScope {
         required property int fieldIndex
         property alias input: entry
         readonly property bool camera: fieldIndex === -1
+        readonly property bool lead: fieldIndex === 10
         readonly property bool numbered: fieldIndex >= 0 && fieldIndex < 9
         radius: 14
         color: entry.activeFocus ? "#ffffff" : "#eef2f8"
@@ -86,7 +87,7 @@ FocusScope {
         }
         TextInput {
             id: entry
-            objectName: field.camera ? "cameraHeight" : "offset" + field.fieldIndex
+            objectName: field.camera ? "cameraHeight" : field.lead ? "closeMaxLead" : "offset" + field.fieldIndex
             anchors.fill: parent
             anchors.leftMargin: field.numbered ? 30 : 8
             anchors.rightMargin: 8
@@ -101,12 +102,14 @@ FocusScope {
             clip: true
             selectByMouse: true
             inputMethodHints: Qt.ImhFormattedNumbersOnly
-            Accessible.name: field.camera ? "摄像头高度，毫米" : field.numbered
+            Accessible.name: field.camera ? "摄像头高度，毫米" : field.lead ? "手指跟随偏差，度" : field.numbered
                 ? "第 " + (field.fieldIndex+1) + " 格水平右移量，毫米" : "高度下调，毫米"
             // 完整保留编辑中的空串、负号和小数，由原有偏移校验决定是否可保存。
-            text: !board.editor.active ? "" : field.camera ? board.editor.cameraHeight : board.editor.fields[field.fieldIndex]
+            text: !board.editor.active ? "" : field.camera ? board.editor.cameraHeight
+                : field.lead ? board.editor.closeMaxLead : board.editor.fields[field.fieldIndex]
             onTextEdited: {
                 if (field.camera) board.cameraHeight(text)
+                else if (field.lead) board.closeMaxLead(text)
                 else board.offset(field.fieldIndex, text)
             }
             onActiveFocusChanged: if (activeFocus) selectAll()
@@ -117,7 +120,7 @@ FocusScope {
     Item {
         anchors.centerIn: parent
         width: 530
-        height: 616
+        height: 674
         scale: Math.min(1, (sheet.width-28)/width, (sheet.height-28)/height) * (.965 + .035*sheet.opening)
         opacity: sheet.opening
 
@@ -134,7 +137,7 @@ FocusScope {
             width: parent.width - 52
             height: parent.height
             Type { y: 20; height: 34; text: "更多设置（偏移量设置）"; font.pixelSize: 24; font.weight: 650 }
-            Type { y: 24; height: 30; anchors.right: parent.right; text: "单位  mm"; color: "#5f7087" }
+            Type { y: 24; height: 30; anchors.right: parent.right; text: "长度单位  mm"; color: "#5f7087" }
             Type { y: 64; height: 42; text: "摄像头高度"; font.pixelSize: 17; font.weight: 610 }
             Type { x: 99; y: 64; height: 42; text: "光心到台面"; color: "#52657c" }
             OffsetField {
@@ -215,9 +218,17 @@ FocusScope {
                 color: sheet.draft.z === "—" ? "#bc2f32" : "#087354"
             }
             Type { y: 464; height: 22; text: "高度下调对本球九格通用。填 0 沿用标定高度，负数向上。"; color: "#52657c" }
-            Type { y: 489; height: 22; text: sheet.draft.active ? sheet.draft.limits : ""; color: "#52657c" }
+            Type { y: 496; height: 42; text: "手指跟随偏差 (°)"; font.pixelSize: 16; font.weight: 600 }
+            OffsetField { id: leadField; x: 140; y: 496; width: 102; height: 42; fieldIndex: 10 }
             Type {
-                y: 514
+                anchors.right: parent.right
+                y: 496; height: 42
+                color: "#52657c"
+                text: sheet.draft.active ? sheet.draft.leadRange : ""
+            }
+            Type { y: 547; height: 22; text: sheet.draft.active ? sheet.draft.limits : ""; color: "#52657c" }
+            Type {
+                y: 572
                 height: 24
                 width: parent.width
                 color: sheet.invalid ? "#c82530" : "#52657c"
@@ -226,7 +237,7 @@ FocusScope {
             }
             Pill {
                 id: reset
-                x: 0; y: 551; width: 148; height: 42
+                x: 0; y: 609; width: 148; height: 42
                 text: "恢复本球默认值"; kind: "plain"
                 onClicked: board.resetOffsets()
             }

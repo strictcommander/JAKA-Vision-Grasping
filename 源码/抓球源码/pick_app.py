@@ -465,7 +465,8 @@ class Console:
                     error = error or f"{BALLS[name]}的九格和高度都需要填写数字。"
                     continue
                 try:
-                    item = Offset(tuple(row[:9]),row[9])
+                    # 旧界面只编辑偏移，保留正式界面为本球设置的手指跟随偏差。
+                    item = Offset(tuple(row[:9]),row[9],self.offsets[name].close_max_lead)
                     z = self.data[2][name].z_mm - item.down_mm
                     if z <= 0:
                         raise ValueError("抓取 Z 必须大于零。")

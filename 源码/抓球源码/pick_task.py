@@ -645,7 +645,7 @@ class Task:
         self.check()
         self.report(f"{BALLS[name]}收紧中，先受阻的手指保持，其余继续收紧，等待三指分别确认")
         arm.read()
-        self._step("收紧三指")
+        self._step("收紧三指", f"手指跟随偏差上限 {self.offsets[name].close_max_lead:g}°")
         result = hand.grip()
         # 只接受灵巧手已转入保持状态的明确结果，绝不靠错误文本判断能否撤回。
         # 先记入本球的步骤，即使之后的复核或回程失败也能保留最初的原因。
@@ -745,6 +745,7 @@ class Task:
             self._step("复核灵巧手预连接" if self.standby else "连接灵巧手")
             connect = self.standby.take if self.standby else Gripper
             hand = connect(self.profiles[name], self.stop, speed=self.grip_speed,
+                           close_max_lead=self.offsets[name].close_max_lead,
                            on_pause=on_pause, on_resume=on_resume)
             if self.log is not None:
                 hand.trace = self.log.hand_event

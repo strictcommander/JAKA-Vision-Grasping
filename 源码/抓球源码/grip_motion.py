@@ -31,8 +31,10 @@ REQUIRED_CONTACTS = len(FINGERS)
 RELEASED_FINGERS = 2
 # 只改变收紧时的 0x66 驱动力矩指令，不改原标定、逐指停发电流或硬件保护。
 CLOSING_DRIVE = {"baseball": 230, "tennis": 230, "pingpong": 205}
-# 抓球收紧时下一条目标最多领先实测角 7°，已包含本步。标定记录仍按原规则校验。
+# 抓球时下一条目标可领先实测角的上限已包含本步。标定记录仍按原规则校验。
+MIN_CLOSE_LEAD, MAX_CLOSE_LEAD = 4.5, 10.
 CLOSE_MAX_LEAD = 7.0
+_KEEP_LEAD = object()  # 换球时省略参数才沿用当前值，显式传入 None 须报错。
 # 角度上报分辨率为 1°。至少跨过两个整度的指令增量，按所选速度同步计时。
 CONTACT_TRAVEL = 2.
 LOCK_TOL_DEG = 1.  # 相对首次受阻角度容许一个编码器读数的波动。
@@ -60,6 +62,14 @@ def _interval(speed):
             or not MIN_CLOSE_SPEED <= speed <= MAX_CLOSE_SPEED):
         raise ValueError(f"三指收紧速度应在 {MIN_CLOSE_SPEED:g} 至 {MAX_CLOSE_SPEED:g} °/s 之间。")
     return STEP_DEG / speed
+
+
+def check_close_max_lead(value):
+    # 限值必须能由整度反馈和半度指令精确达到，才能按同一边界复核受阻。
+    if (type(value) not in (int, float) or not MIN_CLOSE_LEAD <= value <= MAX_CLOSE_LEAD
+            or value % STEP_DEG != 0):
+        raise ValueError(f"手指跟随偏差须在 {MIN_CLOSE_LEAD:g}° 至 {MAX_CLOSE_LEAD:g}° 之间，步长 {STEP_DEG:g}°。")
+    return float(value)
 
 
 @dataclass(frozen=True)
@@ -136,6 +146,7 @@ class _Travel:
 
     high: float
     progress_at: float
+    close_max_lead: float = field(default=CLOSE_MAX_LEAD, kw_only=True)
     moved: bool = False
     angle: float | None = None
     since: float = 0.
@@ -166,7 +177,7 @@ class _Travel:
         # 标定角度仅用于计算驱动力矩。实际行程按关节角、跟随偏差和反馈进展限制。
         if target > MAX_ANGLE:
             return "已到关节安全角度上限"
-        if target - actual > CLOSE_MAX_LEAD:
+        if target - actual > self.close_max_lead:
             return "下一步超过跟随偏差上限"
         if target - self.progress_at > MAX_NO_PROGRESS:
             return "无进展行程已到上限"
@@ -181,7 +192,7 @@ class _Travel:
                 and now - max(sent_at, self.still_since) >= max(interval, SETTLE_TIME))
 
     def at_lead_limit(self, actual, target, sent_at, now, interval):
-        if not (self.moved and actual == self.high and target - actual == CLOSE_MAX_LEAD
+        if not (self.moved and actual == self.high and target - actual == self.close_max_lead
                 and self.settled(sent_at, now, interval)):
             return False
         duration = CONTACT_TRAVEL / STEP_DEG * interval
@@ -256,7 +267,8 @@ class _HandTrace:
 class _Motion:
     """三指按顺序张开、收紧、放开。张开后允许被球推偏，收紧完成再验收。"""
 
-    def __init__(self, hand, profile, guard, speed=2.0, on_pause=None, on_resume=None):
+    def __init__(self, hand, profile, guard, speed=2.0, on_pause=None, on_resume=None,
+                 *, close_max_lead=CLOSE_MAX_LEAD):
         self.hand, self.profile, self.guard = hand, profile, guard
         self.state = "ready"
         self.open_angles = self.hold_angles = self.hold_targets = None
@@ -264,6 +276,7 @@ class _Motion:
         self.open_pressure = None
         self.verify_at = 0
         self.interval = _interval(speed)
+        self.close_max_lead = check_close_max_lead(close_max_lead)
         self.sent = [None] * 3
         self.limits, self.temps = tuple(hand.limits), tuple(hand.temps)
         self.on_pause, self.on_resume = on_pause, on_resume
@@ -444,15 +457,16 @@ class _Motion:
             raise RuntimeError(f"放球后三指未保持张开，实测 {sample['angles_deg']}°。")
         return sample
 
-    def next_ball(self, profile):
+    def next_ball(self, profile, *, close_max_lead=_KEEP_LEAD):
         # 允许在初始位跳过已移出的目标。张开或松手已验收，只读复核，不发令或重复等待。
         if self.state not in ("open", "release") or self.trial is not None:
             raise RuntimeError("尚未完成张开或松手，不能切换球种。")
         self.profile.check_next(profile)
+        lead = self.close_max_lead if close_max_lead is _KEEP_LEAD else check_close_max_lead(close_max_lead)
         sample = self.read(verify=True)
         if not self._opened(sample):
             raise RuntimeError(f"换球前未保持张开停稳，实测 {sample['angles_deg']}°。")
-        self.profile = profile
+        self.profile, self.close_max_lead = profile, lead
         self.open_angles = tuple(sample["angles_deg"])
         self.open_pressure = tuple(sample["normal_raw_n"])
         self.hold_angles = self.hold_targets = None
@@ -629,7 +643,8 @@ class _Motion:
         origin = [command if abs(a-z) <= ZERO_TOL else a
                   for a,z,command in zip(initial["angles_deg"], ZERO_DEG, OPEN_COMMAND)]
         trial = self.trial = _Sweep(origin, False, [False]*3)
-        travel = [_Travel(a, z) for a,z in zip(initial["angles_deg"], origin)]
+        travel = [_Travel(a, z, close_max_lead=self.close_max_lead)
+                  for a, z in zip(initial["angles_deg"], origin)]
         self._limit_fingers(initial)
         self._closing_contacts(trial, travel, initial)
         last = monotonic()
@@ -786,7 +801,8 @@ class _Motion:
             return final
 
 
-def _worker(profile, channel, stop, pulse, alive, factory, speed, ack, tracing=False, standby=False):
+def _worker(profile, channel, stop, pulse, alive, factory, speed, ack, tracing=False, standby=False,
+            close_max_lead=CLOSE_MAX_LEAD):
     # 厂商库会修改当前目录。一次手动抓取或一批自动抓取共用一个专用子进程。
     trace = _HandTrace("ready") if tracing else None
 
@@ -839,7 +855,8 @@ def _worker(profile, channel, stop, pulse, alive, factory, speed, ack, tracing=F
                 sleep(.04)
         motion = _Motion(device, profile, guard, speed,
                          (lambda reason: notify("pause", reason)) if ack is not None else None,
-                         (lambda: notify("resume")) if ack is not None else None)
+                         (lambda: notify("resume")) if ack is not None else None,
+                         close_max_lead=close_max_lead)
         motion.trace = trace
         if initial_deadline is not None:
             motion._recover(initial_deadline)
@@ -856,16 +873,20 @@ def _worker(profile, channel, stop, pulse, alive, factory, speed, ack, tracing=F
                         # 待机时子进程也禁止运动。接管只核对连接及本次首球，不自动张开。
                         if action != "activate" or motion.state != "ready":
                             raise RuntimeError("预连接尚未交给抓取任务，不能操作三指。")
-                        first, speed, callbacks = request[1]
+                        first, speed, close_max_lead, callbacks = request[1]
                         profile.check_next(first)
                         motion.interval = _interval(speed)
+                        motion.close_max_lead = check_close_max_lead(close_max_lead)
                         result = motion.monitor(verify=True)
                         motion.profile = first
                         if not callbacks:
                             motion.on_pause = motion.on_resume = None
                         standby = False
+                    elif action == "next_ball":
+                        next_profile, next_lead = request[1]
+                        result = motion.next_ball(next_profile, close_max_lead=next_lead)
                     else:
-                        result = motion.next_ball(request[1]) if action == "next_ball" else motion.execute(action)
+                        result = motion.execute(action)
                 except _MissedGrip as exc:
                     # 只接收正常收紧后的判定失败。硬件故障、失联和发令不明仍向外抛出。
                     if action != "grip":
@@ -892,8 +913,10 @@ def _worker(profile, channel, stop, pulse, alive, factory, speed, ack, tracing=F
 class Gripper:
     """由后台任务串行调用。共享停止事件，机械臂移动时持续监测三指。"""
 
-    def __init__(self, profile, cancel, *, speed=2.0, factory=Hand, on_pause=None, on_resume=None):
+    def __init__(self, profile, cancel, *, speed=2.0, close_max_lead=CLOSE_MAX_LEAD,
+                 factory=Hand, on_pause=None, on_resume=None):
         _interval(speed)
+        self.close_max_lead = check_close_max_lead(close_max_lead)
         if (on_pause is None) != (on_resume is None):
             raise ValueError("须同时接入三指暂停和恢复信号。")
         self.on_pause, self.on_resume = on_pause, on_resume
@@ -984,7 +1007,7 @@ class Gripper:
         if self._activated:
             raise RuntimeError("预连接已交给抓取任务，不能重复接管。")
         try:
-            self._call("activate", (self.profile, self.speed, self.on_pause is not None))
+            self._call("activate", (self.profile, self.speed, self.close_max_lead, self.on_pause is not None))
         except Exception:
             self.__exit__(None, None, None)
             raise
@@ -1002,7 +1025,8 @@ class Gripper:
         self.process = ctx.Process(target=_worker, daemon=True,
                                    args=(self.profile, child, self.stop, self.pulse, self.alive,
                                          self.factory, self.speed, self.ack,
-                                         self.trace is not None or self._standby, self._standby))
+                                         self.trace is not None or self._standby, self._standby,
+                                         self.close_max_lead))
         try:
             self.process.start()
         except Exception:
@@ -1049,10 +1073,11 @@ class Gripper:
     def release(self):
         return self._call("release")
 
-    def next_ball(self, profile):
-        """仅在初始位置且已完成张开或松手后调用。下一次可直接收紧。"""
-        sample = self._call("next_ball", profile)
-        self.profile = profile
+    def next_ball(self, profile, *, close_max_lead=_KEEP_LEAD):
+        """初始位张开或松手后，将下一球档案和跟随差一起交给子进程，复核通过才切换。"""
+        lead = self.close_max_lead if close_max_lead is _KEEP_LEAD else check_close_max_lead(close_max_lead)
+        sample = self._call("next_ball", (profile, lead))
+        self.profile, self.close_max_lead = profile, lead
         return sample
 
 
@@ -1090,8 +1115,10 @@ class HandStandby:
                 raise
             self._prepared = True
 
-    def take(self, profile, cancel, *, speed=2., on_pause=None, on_resume=None):
+    def take(self, profile, cancel, *, speed=2., close_max_lead=CLOSE_MAX_LEAD,
+             on_pause=None, on_resume=None):
         _interval(speed)
+        close_max_lead = check_close_max_lead(close_max_lead)
         if (on_pause is None) != (on_resume is None):
             raise ValueError("须同时接入三指暂停和恢复信号。")
         with self._lock:
@@ -1102,7 +1129,7 @@ class HandStandby:
             hand = self._hand
             hand.profile.check_next(profile)
             self._taken = True
-            hand.profile, hand.speed = profile, speed
+            hand.profile, hand.speed, hand.close_max_lead = profile, speed, close_max_lead
             hand.on_pause, hand.on_resume = on_pause, on_resume
             hand.cancel = cancel
             return hand

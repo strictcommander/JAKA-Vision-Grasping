@@ -9,6 +9,7 @@ from tempfile import NamedTemporaryFile
 from types import MappingProxyType
 
 from ball_vision import CAMERA_HEIGHT_MM, check_camera_height
+from grip_motion import CLOSE_MAX_LEAD, check_close_max_lead
 from heights import BALLS
 
 
@@ -28,6 +29,7 @@ def _mm(value):
 class Offset:
     right_mm: tuple
     down_mm: float
+    close_max_lead: float = CLOSE_MAX_LEAD
 
     def __post_init__(self):
         if not isinstance(self.right_mm, (list, tuple)) or len(self.right_mm) != 9:
@@ -39,6 +41,7 @@ class Offset:
         if abs(_mm(self.down_mm)) > MAX_DOWN:
             raise ValueError(f"高度偏移须在 ±{MAX_DOWN} mm 内。")
         object.__setattr__(self, "right_mm", values)
+        object.__setattr__(self, "close_max_lead", check_close_max_lead(self.close_max_lead))
 
     def right(self, cell):
         # 始终按识别的原格号计算，补偿后的抓取点不再参与分格。
@@ -49,7 +52,7 @@ class Offset:
 
 @dataclass(frozen=True, eq=False)
 class Corrections(Mapping):
-    """保留按球名查偏移的接口，摄像头高度由三种球共用。"""
+    """按球名读取偏移和手指跟随偏差，摄像头高度由三种球共用。"""
     by_ball: Mapping
     camera_height_mm: float = CAMERA_HEIGHT_MM
 
@@ -100,7 +103,7 @@ def load_offsets(root):
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise ValueError("设置格式有误。")
-        # 旧文件仅含三组偏移，原程序使用固定的 530 mm。读取时不改写原文件。
+        # 旧文件缺少的字段沿用各自的原固定值；显式填写的非法值不能通过校验。
         height = data.pop("camera_height_mm", CAMERA_HEIGHT_MM)
         if set(data) != set(BALLS):
             raise ValueError("缺少三球偏移或存在未知球种。")

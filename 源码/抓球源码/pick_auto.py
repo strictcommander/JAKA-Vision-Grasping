@@ -160,6 +160,7 @@ class Automatic(Task):
             arm.verify_resume = verify_resume
             connect = self.standby.take if self.standby else Gripper
             hand = connect(self.profiles[names[0]], self.stop, speed=self.grip_speed,
+                           close_max_lead=self.offsets[names[0]].close_max_lead,
                            on_pause=pause, on_resume=resume)
             if self.log is not None:
                 hand.trace = self.log.hand_event
@@ -211,7 +212,7 @@ class Automatic(Task):
                     self.log.select_ball(round_no, BALLS[name], None)
                 if attempts or name != profile:
                     self._step("切换抓取参数", BALLS[name])
-                    hand.next_ball(self.profiles[name])
+                    hand.next_ball(self.profiles[name], close_max_lead=self.offsets[name].close_max_lead)
                     arm.wait_hand()
                     profile = name
                 arm.set_speed(self.outbound_speed)
