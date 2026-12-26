@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from math import isfinite
 import multiprocessing as mp
-from queue import Queue
+from queue import Empty, Queue
 from threading import Event, Lock, Thread
 from time import monotonic, perf_counter, sleep
 
@@ -944,6 +944,7 @@ class Gripper:
             raise ValueError("须同时接入三指暂停和恢复信号。")
         self.on_pause, self.on_resume = on_pause, on_resume
         self.command = None
+        self.service_prediction = None
         self.speed = speed
         self.profile, self.cancel, self.factory = profile, cancel, factory
         self.replies = Queue()
@@ -986,7 +987,9 @@ class Gripper:
                     if kind in ("pause", "resume"):
                         if self.ack is None or paused == (kind == "pause"):
                             raise RuntimeError("三指暂停状态不一致。")
-                        paused = self._paused = kind == "pause"
+                        paused = kind == "pause"
+                        if paused:
+                            self._paused = True
                         # 预连接恢复期间只更新就绪状态，不触发机械臂的暂停或恢复动作。
                         if not self._standby or self._activated:
                             if paused:
@@ -996,6 +999,7 @@ class Gripper:
                         if self._cancelled():
                             raise RuntimeError("已请求停止，不再恢复三指动作。")
                         self.ack.value = True
+                        self._paused = paused
                         continue
                     ready = True
                     if kind == "activate":
@@ -1017,15 +1021,40 @@ class Gripper:
                 self._publish(fault_rows)
                 self.replies.put(("error", self.error))
 
+    def _wait_reply(self, action):
+        service = self.service_prediction
+        if service is None or action not in ("grip", "release"):
+            return self.replies.get()
+        # 只在调用线程处理预检。先取已有应答，回调提前结束时用剩余时间等应答，避免空转。
+        wait = 0.
+        while True:
+            try:
+                return self.replies.get(timeout=wait)
+            except Empty:
+                pass
+            if self._cancelled() or self.stop.value:
+                raise RuntimeError(self.error or "已请求停止，未继续操作三指。")
+            start = monotonic()
+            if not self._paused:
+                try:
+                    service(.01)
+                except BaseException:
+                    self.stop.value = True
+                    self.cancel.set()
+                    raise
+            wait = max(0., .01 - (monotonic() - start))
+
     def _call(self, action, data=None):
         if self._cancelled() or self.stop.value:
             raise RuntimeError(self.error or "已停止，未操作三指。")
         self.command = action
-        if action != "ready":
-            self.channel.send((action, data) if action in ("next_ball", "activate") else action)
-        name, value = self.replies.get()
-        self.command = None
-        if name != action or self._cancelled():
+        try:
+            if action != "ready":
+                self.channel.send((action, data) if action in ("next_ball", "activate") else action)
+            name, value = self._wait_reply(action)
+        finally:
+            self.command = None
+        if name != action or self._cancelled() or self.stop.value:
             raise RuntimeError(self.error or "三指已停止或应答不匹配。")
         return value
 

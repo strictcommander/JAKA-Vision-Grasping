@@ -1,6 +1,8 @@
 """JAKA 2.2.7 受控直线运动。只有 move 会下发运动，所有外部位姿用毫米和度。"""
 
 from collections import deque
+from concurrent.futures import Future
+from queue import Empty, Queue
 from bisect import bisect_left
 import ctypes as C
 from dataclasses import dataclass
@@ -41,6 +43,8 @@ SETTLE_SECONDS = .6
 MAX_JOINT_STEP = 10.
 # 实验设备在 Cobo π 中的关节限位，正负限位对称。换设备时须核对。
 JOINT_LIMITS = (360., 125., 130., 360., 120., 360.)
+# 程序额外限制第 5 轴至 ±115°，不改控制器的 ±120°。规划仍须向内预留 JOINT_TOL。
+MOTION_LIMITS = (*JOINT_LIMITS[:4], min(JOINT_LIMITS[4], 115.), JOINT_LIMITS[5])
 MIN_MM, MIN_DEG = 1., .2
 HAND_TIMEOUT = 10.
 
@@ -141,7 +145,7 @@ def _joint_error(a, b):
 def _check_joints(values, source, *, planned=False, reserve=False, leaving=None):
     # 不把越界角取模折回。已经贴边时，仅明确回位的首段允许单向退出余量区。
     for i, angle in enumerate(_six(values), start=1):
-        limit = JOINT_LIMITS[i-1]
+        limit = MOTION_LIMITS[i-1]
         if abs(angle) > limit:
             error = Unreachable if planned else ValueError
             raise error(f"{source}第 {i} 关节为 {angle:.5f}°，超出 ±{limit:g}° 软限位。")
@@ -325,7 +329,7 @@ class _PathCheck:
         left, right = self.nodes[i-1].joints, self.nodes[i].joints
         for n,(v,a,b) in enumerate(zip(point.joints,left,right),1):
             prior = self.last_joints[n-1]
-            if abs(v) > JOINT_LIMITS[n-1] - JOINT_TOL and abs(v) > abs(prior):
+            if abs(v) > MOTION_LIMITS[n-1] - JOINT_TOL and abs(v) > abs(prior):
                 raise RuntimeError(f"第 {n} 关节继续靠近软限位。")
             if not min(a,b)-FEEDBACK_JOINT <= v <= max(a,b)+FEEDBACK_JOINT:
                 raise RuntimeError(f"第 {n} 关节偏离预检路径。")
@@ -599,7 +603,121 @@ class _MoveTiming:
             callback(*row)
 
 
-class Arm:
+class _Kinematics:
+    """当前抓放和下一球共用逐段逆解、关节限位、分支连续性和正解检查。"""
+
+    def can_reach(self, pose):
+        """快速筛查终点，不能代替整条路径预检。"""
+        self._check()
+        target = _six(pose)
+        try:
+            joints = self._driver.inverse(self._at.joints, target)
+            _check_joints(joints, "路径逆解", planned=True)
+        except Unreachable:
+            self._check()
+            return False
+        self._check()
+        return True
+
+    def _plan_part(self, start, target, parts, leaving=False):
+        self._check()
+        try:
+            joints = self._driver.inverse(start.joints, target)
+        except Unreachable as exc:
+            raise Unreachable(f"目标 XYZ {target[0]:.2f} / {target[1]:.2f} / {target[2]:.2f} mm，{exc}") from exc
+        _check_joints(joints, "路径逆解", planned=True, leaving=start.joints if leaving else None)
+        jump = _joint_error(joints, start.joints)
+        if jump > MAX_JOINT_STEP:
+            # 仅在两端逆解都合法时沿原直线二分，避免跨分支和绕圈。
+            mm, deg = _error(start.pose, target)
+            if jump >= 180. or (mm < 2*MIN_MM and deg < 2*MIN_DEG):
+                raise Unreachable(f"沿途关节角变化 {jump:.2f}°，可能发生翻腕、绕圈或经过奇异位形。")
+            middle = next(_segments(start.pose, target, minimum=2))
+            halfway = self._plan_part(start, middle, parts, leaving)
+            end = self._plan_part(halfway, target, parts, leaving)
+            if _joint_error(joints, end.joints) > JOINT_TOL:
+                raise Unreachable("细分前后终点关节解不一致，可能发生翻腕或绕圈。")
+            return end
+        if not _close(target, self._driver.forward(joints)):
+            raise ValueError("关节逆解未能还原目标位姿。")
+        part = _Point(target, joints)
+        parts.append(part)
+        return part
+
+    def _build_plan(self, current, poses, home_end, returning):
+        plan = deque()
+        targets = [_six(item) for item in poses]
+        if (self._return_only and not returning) or (returning and not home_end):
+            raise ValueError("单独回位必须以初始位置结束。")
+        # 初始高度只描述回位终点。整条路径从实测位姿出发，逐段验算六关节。
+        for index,target in enumerate(targets):
+            parts = []
+            leaving = returning and index == 0
+            for pose in _segments(current.pose, target):
+                current = self._plan_part(current, pose, parts, leaving)
+            _check_joints(current.joints, "路径终点", planned=True)
+            plan.append((target, tuple(parts)))
+        if home_end and not current.matches(self.home):
+            raise Unreachable("回位路径终点的工具姿态或六关节与初始记录不符。")
+        return plan
+
+
+class _Prediction(_Kinematics):
+    """按已记录的初始位做预检。后台只有计算请求队列，接触不到运动接口。"""
+
+    def __init__(self, arm):
+        self.frame, self.home, self._at = arm.frame, arm.home, arm.home
+        self._driver = self
+        self._return_only = False
+        self.speed_ratio = arm.speed_ratio
+        self.stop = arm.stop
+        self.cancel = Event()
+        self.requests = Queue()
+        self.issued = set()
+        self.pending = None
+
+    def _check(self):
+        if self.stop.is_set() or self.cancel.is_set():
+            raise InterruptedError("下一球预检已取消。")
+
+    def _ask(self, op, *args):
+        self._check()
+        answer = Future()
+        self.requests.put((op,args,answer))
+        while True:
+            self._check()
+            try:
+                return answer.result(timeout=.02)
+            except TimeoutError:
+                if answer.done():
+                    return answer.result()
+
+    def inverse(self, joints, pose):
+        return self._ask("inverse",joints,pose)
+
+    def forward(self, joints):
+        return self._ask("forward",joints)
+
+    def preflight(self, poses, *, home_end):
+        self._check()
+        self.pending = None
+        if not home_end:
+            raise ValueError("提前规划必须包含完整往返。")
+        plan = self._build_plan(self.home,poses,True,False)
+        if not plan:
+            raise ValueError("下一球预检路线为空。")
+        self.pending = _Route(self.frame,self.home,self.home,tuple(plan))
+
+    def take_route(self):
+        self._check()
+        if self.pending is None:
+            raise ValueError("没有可用的下一球预检路线。")
+        route,self.pending = self.pending,None
+        self.issued.add(route)
+        return route
+
+
+class Arm(_Kinematics):
     """执行完整预检或取用同一连接的预检结果，发令前都要核对实际起点。"""
 
     def __init__(self, home, stop_event, *, speed=MotionSpeed(), connection=None, returning=False):
@@ -624,6 +742,7 @@ class Arm:
         self.before_departure = None
         self.speed_ratio = None
         self._mode_read = None
+        self.prediction = self._preview = None
         self.timing = self.timing_error = None
         self._next_pick = self._pick = None
         self.pick_warning = ""
@@ -632,6 +751,71 @@ class Arm:
         self._hand_until = None
         self._hand_expired = False
         self._hand_reason = ""
+
+    def start_prediction(self, pool, calculate):
+        self._check()
+        if self.prediction is not None or not self._driver.valid or self._return_only:
+            raise RuntimeError("当前连接无法开始下一球预检。")
+        self._preview = _Prediction(self)
+        self.prediction = pool.submit(calculate,self._preview)
+
+    def service_prediction(self, seconds):
+        """只在控制线程原有等候间隙处理正逆解。每个请求前让停止和手部暂停优先。"""
+        end = perf_counter()+seconds
+        job = self.prediction
+        while True:
+            left = end-perf_counter()
+            if left <= 0. or self.stop.is_set() or self._hand_pending.is_set():
+                return
+            if job is None or job.done():
+                self._hand_pending.wait(left)
+                return
+            try:
+                op,args,answer = self._preview.requests.get(timeout=min(left,.002))
+            except Empty:
+                continue
+            if self._hand_pending.is_set() or self.stop.is_set() or perf_counter() >= end:
+                self._preview.requests.put((op,args,answer))
+                return
+            try:
+                if not self._driver.valid:
+                    raise RuntimeError("预检中机械臂连接已失效。")
+                if op == "inverse":
+                    result = self._driver.inverse(*args)
+                elif op == "forward":
+                    result = self._driver.forward(*args)
+                else:
+                    raise RuntimeError("下一球预检只允许正逆解计算。")
+            except Unreachable as exc:
+                answer.set_exception(exc)
+            except BaseException as exc:
+                answer.set_exception(exc)
+                raise
+            else:
+                answer.set_result(result)
+
+    def finish_prediction(self, *, accept):
+        """仅原连接可以登记完整路线。中止、漏抓、场景改变时直接撤销。"""
+        job,preview = self.prediction,self._preview
+        if job is None:
+            return None
+        try:
+            if not accept:
+                return None
+            while not job.done():
+                self._check()
+                self.wait_hand()
+                self.service_prediction(.01)
+            book = job.result()
+            self._check()
+            if not self._driver.valid or self._driver.frame != preview.frame:
+                raise RuntimeError("预检期间控制器连接或坐标系已变化。")
+            for route in preview.issued:
+                self._driver.routes.add(route)
+            return book
+        finally:
+            preview.cancel.set()
+            self.prediction = self._preview = None
 
     def pause_hand(self, reason=None):
         """手指监控线程只通知，不调用机械臂 SDK，也不等待动作结束。"""
@@ -691,6 +875,7 @@ class Arm:
             raise
 
     def __exit__(self, kind, exc, tb):
+        self.finish_prediction(accept=False)
         self._plan.clear()
         self._next_pick = self._pick = None
         self._planned_start = None
@@ -766,44 +951,6 @@ class Arm:
         self._stationary()
         return first
 
-    def can_reach(self, pose):
-        """快速筛查终点，不能代替整条路径预检。"""
-        self._check()
-        target = _six(pose)
-        try:
-            joints = self._driver.inverse(self._at.joints, target)
-            _check_joints(joints, "路径逆解", planned=True)
-        except Unreachable:
-            self._check()
-            return False
-        self._check()
-        return True
-
-    def _plan_part(self, start, target, parts, leaving=False):
-        self._check()
-        try:
-            joints = self._driver.inverse(start.joints, target)
-        except Unreachable as exc:
-            raise Unreachable(f"目标 XYZ {target[0]:.2f} / {target[1]:.2f} / {target[2]:.2f} mm，{exc}") from exc
-        _check_joints(joints, "路径逆解", planned=True, leaving=start.joints if leaving else None)
-        jump = _joint_error(joints, start.joints)
-        if jump > MAX_JOINT_STEP:
-            # 仅在两端逆解都合法时沿原直线二分，避免跨分支和绕圈。
-            mm, deg = _error(start.pose, target)
-            if jump >= 180. or (mm < 2*MIN_MM and deg < 2*MIN_DEG):
-                raise Unreachable(f"沿途关节角变化 {jump:.2f}°，可能发生翻腕、绕圈或经过奇异位形。")
-            middle = next(_segments(start.pose, target, minimum=2))
-            halfway = self._plan_part(start, middle, parts, leaving)
-            end = self._plan_part(halfway, target, parts, leaving)
-            if _joint_error(joints, end.joints) > JOINT_TOL:
-                raise Unreachable("细分前后终点关节解不一致，可能发生翻腕或绕圈。")
-            return end
-        if not _close(target, self._driver.forward(joints)):
-            raise ValueError("关节逆解未能还原目标位姿。")
-        part = _Point(target, joints)
-        parts.append(part)
-        return part
-
     def preflight(self, poses, home_end=False, *, returning=False):
         if self._executing and self._plan:
             raise RuntimeError("已有未执行完的路线，不能替换。")
@@ -811,22 +958,8 @@ class Arm:
         self._home_end = False
         self._planned_start = None
         self._executing = False
-        current, _ = self._stationary()
-        start = current
-        plan = deque()
-        targets = [_six(item) for item in poses]
-        if (self._return_only and not returning) or (returning and not home_end):
-            raise ValueError("单独回位必须以初始位置结束。")
-        # 初始高度只描述回位终点。整条路径从实测位姿出发，逐段验算六关节。
-        for index,target in enumerate(targets):
-            parts = []
-            leaving = returning and index == 0
-            for pose in _segments(current.pose, target):
-                current = self._plan_part(current, pose, parts, leaving)
-            _check_joints(current.joints, "路径终点", planned=True)
-            plan.append((target, tuple(parts)))
-        if home_end and not current.matches(self.home):
-            raise Unreachable("回位路径终点的工具姿态或六关节与初始记录不符。")
+        start, _ = self._stationary()
+        plan = self._build_plan(start,poses,home_end,returning)
         self._stationary()
         self._plan = plan
         self._home_end = home_end
@@ -1025,7 +1158,7 @@ class Arm:
                     speed = min(speed, vertical*mm/abs(dz))
                     linear_accel = min(linear_accel, vertical_accel*mm/abs(dz))
             # 单独回位若从限位附近退出，保留原有的低速限制。
-            if any(abs(q) > limit-JOINT_TOL for q,limit in zip(start.joints,JOINT_LIMITS)):
+            if any(abs(q) > limit-JOINT_TOL for q,limit in zip(start.joints,MOTION_LIMITS)):
                 speed, wrist = min(speed, VERTICAL), min(wrist, DEFAULT_WRIST)
                 linear_accel = min(linear_accel, LINEAR_ACCELERATION)
                 wrist_accel = min(wrist_accel, WRIST_ACCELERATION)
@@ -1103,7 +1236,10 @@ class Arm:
                         raise TimeoutError("机械臂没有继续前进，已中止。")
                     busy = busy or not idle
                     if remaining.pending_at is None and original.pending_at is None:
-                        self._hand_pending.wait(.02)
+                        if self.prediction is not None and not self.prediction.done():
+                            self.service_prediction(.02)
+                        else:
+                            self._hand_pending.wait(.02)
             except BaseException as exc:
                 self._abort(str(exc))
                 if timing:
