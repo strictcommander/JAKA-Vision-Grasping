@@ -111,6 +111,15 @@ def check_tip_floor(pose, tip_floor, center_offset, hand_radius):
 
 
 @dataclass
+class _Transfer:
+    """只在本次已预检的两段高处横移内共享，切换球或回程时重新建立。"""
+    first_line: int | None = None  # None 尚未观察到执行，正数为首条指令，0 表示已经切段。
+    queue_note: str = ""
+    sync_count: int = 0
+    peak_along: float = 0.
+
+
+@dataclass
 class _PickGuard:
     floor_mm: float | None
     vertical: bool
@@ -124,6 +133,7 @@ class _PickGuard:
     peak_mm: float = 0.
     previous: tuple | None = None
     previous_mm: float = 0.
+    transfer: _Transfer | None = None
 
     def observe(self, pose, original, remaining):
         # 先记当前实测帧。即使本帧另有高度、姿态或关节异常，日志也包含峰值。
@@ -137,6 +147,12 @@ class _PickGuard:
             self.peak_mm = max(self.peak_mm, drift)
         if self.geometry is not None:
             crossing = paired and original.side(self.previous) <= 0. < original.side(pose)
+            if paired:
+                # 净空要覆盖同一转角下的完整位置误差，不能只算垂直于路径的分量。
+                leg = original.after if original.side(pose) > 0. else original.active
+                if leg.rotating:
+                    expected = leg._xyz_at(leg._progress(pose))
+                    drift = max(drift, dist(expected, pose[:3]))
             self.geometry.check_feedback(self.previous, pose, max(self.previous_mm, drift),
                                          vertical=self.vertical, lifting=self.arrival_floor is not None,
                                          crossing=crossing)
@@ -286,7 +302,7 @@ class _Route:
 class _PathCheck:
     """把反馈投影到预检直线或原地转腕的旋转轴上，不在采样点停车。"""
 
-    def __init__(self, start, parts, *, picking=False):
+    def __init__(self, start, parts, *, picking=False, transfer=None):
         self.nodes = [start, *parts]
         self.first, self.last = start.pose, parts[-1].pose
         self.length, self.angle = _error(self.first, self.last)
@@ -303,6 +319,7 @@ class _PathCheck:
         self.pending_at = None
         self.require_recovery = False
         self.picking = picking
+        self.transfer = transfer
 
     def _progress(self, pose):
         if self.rotating:
@@ -311,6 +328,10 @@ class _PathCheck:
         if self.length == 0:
             return 0.
         return sum((x-y)*d for x,y,d in zip(pose,self.first,self.direction))/self.length
+
+    def _xyz_at(self, at):
+        fraction = min(1., max(0., at/self.size)) if self.size else 1.
+        return tuple(x+fraction*d for x,d in zip(self.first, self.direction))
 
     def _check_pose(self, pose, moving_at=None):
         at = self._progress(pose)
@@ -337,8 +358,17 @@ class _PathCheck:
             transient = True
         fraction = min(1., max(0., at/self.size)) if self.size else 1.
         if self.rotating:
-            xyz = tuple(x+fraction*d for x,d in zip(self.first, self.direction))
-            if dist(xyz, pose[:3]) > max(FEEDBACK_MM, distance) + 1e-9:
+            xyz = self._xyz_at(at)
+            combined = dist(xyz, pose[:3])
+            if self.transfer is not None and moving and self.length > 0.:
+                # 用沿预检直线的投影与转腕进度比较。侧偏仍独立计入净空和反馈复核。
+                along = abs(sum((x-y)*d for x,y,d in zip(pose,xyz,self.direction))/self.length)
+                if along > FEEDBACK_MM + 1e-9:
+                    raise RuntimeError(f"机械臂平移与转腕进度不一致。沿程差 {along:.3f} mm。")
+                if combined > max(FEEDBACK_MM, distance) + 1e-9:
+                    self.transfer.sync_count += 1
+                    self.transfer.peak_along = max(self.transfer.peak_along, along)
+            elif combined > max(FEEDBACK_MM, distance) + 1e-9:
                 raise RuntimeError("机械臂平移与转腕进度不一致。")
         expected = self.rotation @ cv2.Rodrigues(self.rv*fraction)[0]
         actual = _rotation(pose[3:])
@@ -401,9 +431,10 @@ class _ThroughPath:
 
     rotating = False
 
-    def __init__(self, start, incoming, outgoing):
-        self.before = _PathCheck(start, incoming, picking=True)
-        self.after = _PathCheck(incoming[-1], outgoing, picking=True)
+    def __init__(self, start, incoming, outgoing, transfer):
+        self.transfer = transfer
+        self.before = _PathCheck(start, incoming, picking=True, transfer=transfer)
+        self.after = _PathCheck(incoming[-1], outgoing, picking=True, transfer=transfer)
         self.first, self.middle, self.last = start.pose, incoming[-1].pose, outgoing[-1].pose
         # 中点平分面的正方向同时沿两条线前进；即使反馈恰好跳过中点也能切段。
         self.normal = tuple(u/self.before.length + v/self.after.length
@@ -499,7 +530,17 @@ class _Controller:
     def actual_tcp(self):
         return self._read("get_actual_tcp_position", _Vector).unpack(3)
 
-    def sample(self, *, paired=False):
+    def _motion_status(self):
+        motion = self._read("get_motion_status", _Motion)
+        if motion.isOnLimit:
+            raise RuntimeError("机械臂控制器已触发软限位。")
+        if motion.paused or motion.isInEstop or motion.isInCollision:
+            raise RuntimeError("机械臂暂停、急停或碰撞保护。")
+        if motion.inpos not in (0, 1) or motion.queue_full or motion.err_add_line:
+            raise RuntimeError("机械臂运动队列异常。")
+        return motion
+
+    def sample(self, *, paired: _Transfer | None = None):
         self._status()
         if self._read("get_program_state", C.c_int).value or self._read("is_in_drag_mode", C.c_int).value:
             raise RuntimeError("机械臂有其他程序运行、暂停或处于拖动模式。")
@@ -509,15 +550,33 @@ class _Controller:
         rate = self._read("get_rapidrate", C.c_double).value
         if not 0. < rate <= 1.:
             raise RuntimeError("控制器速度倍率无效或为零。")
-        motion = self._read("get_motion_status", _Motion)
-        if motion.isOnLimit:
-            raise RuntimeError("机械臂控制器已触发软限位。")
-        if motion.paused or motion.isInEstop or motion.isInCollision:
-            raise RuntimeError("机械臂暂停、急停或碰撞保护。")
-        counts = (0, 1, 2) if paired else (0, 1)
-        if (motion.inpos not in (0, 1) or motion.queue_full or motion.err_add_line
-                or motion.queue not in counts or motion.active_queue not in counts):
-            raise RuntimeError("机械臂运动队列异常。")
+        motion = self._motion_status()
+        if paired is not None:
+            # 只在已观察到第一条指令执行、紧接着切到第二条时允许一次立即复读。
+            # -1 不能作为有效状态使用。复读必须仍是同一条在执行的指令，不补发动作。
+            if (motion.active_queue == -1 and not motion.inpos and motion.queue == 2
+                    and paired.first_line and motion.motion_line == paired.first_line + 1):
+                since = monotonic()
+                line = motion.motion_line
+                paired.first_line = 0
+                paired.queue_note = f"切段指令 {line} 的 active_queue=-1。"
+                self._status()
+                motion = self._motion_status()
+                elapsed = monotonic() - since
+                paired.queue_note += (f"复读 {elapsed*1000:.1f} ms，指令 {motion.motion_line}，"
+                                      f"queue={motion.queue}，active_queue={motion.active_queue}。")
+                if (elapsed > TRANSIENT_SECONDS or motion.motion_line != line or motion.inpos
+                        or motion.queue not in (1, 2) or motion.active_queue != 1):
+                    raise RuntimeError("机械臂运动队列异常。切段状态复核未通过。")
+            elif paired.first_line is None and not motion.inpos:
+                paired.first_line = (motion.motion_line if motion.motion_line > 0 and motion.queue == 2
+                                     and motion.active_queue == 1 else 0)
+            elif paired.first_line and (motion.inpos or motion.motion_line != paired.first_line
+                                        or motion.queue != 2 or motion.active_queue != 1):
+                paired.first_line = 0
+        counts = (0, 1, 2) if paired is not None else (0, 1)
+        if motion.queue not in counts or motion.active_queue not in counts:
+            raise RuntimeError(f"机械臂运动队列异常。queue={motion.queue}，active_queue={motion.active_queue}。")
         self.tcp_since = monotonic()
         pose = self.actual_tcp()
         joints = self._read("get_actual_joint_position", _Vector).unpack()
@@ -997,7 +1056,7 @@ class Arm(_Kinematics):
     def _sample(self, *, paths=None):
         self._check()
         paired = paths is not None and isinstance(paths[0], _ThroughPath)
-        point, idle, rate = self._driver.sample(paired=True) if paired else self._driver.sample()
+        point, idle, rate = self._driver.sample(paired=paths[0].transfer) if paired else self._driver.sample()
         self.speed_ratio = rate
         if paths is not None and self._pick:
             self._pick.observe(point.pose, *paths)
@@ -1281,8 +1340,11 @@ class Arm(_Kinematics):
             timing.note = "控制器状态与本段起点一并核对，已复查连接和断网停止保护标记"
         if timing:
             timing.step("装载预检和计算速度")
-        original = (_ThroughPath(self._at, incoming, parts) if incoming is not None
-                    else _PathCheck(self._at, parts, picking=self._pick is not None))
+        if incoming is not None:
+            guard.transfer = _Transfer()
+            original = _ThroughPath(self._at, incoming, parts, guard.transfer)
+        else:
+            original = _PathCheck(self._at, parts, picking=self._pick is not None)
         remaining = original
         while True:
             if self._hand_pending.is_set():
@@ -1466,6 +1528,12 @@ class Arm(_Kinematics):
                 # 运动中只累计读数，停稳或中止后统一写入日志。
                 self.pick_warning = (f"轨迹偏离超过 {FEEDBACK_MM:g} mm 共 {guard.drift_count} 帧，"
                                      f"最大 {guard.peak_mm:.3f} mm。")
+            if guard and guard.transfer:
+                transfer = guard.transfer
+                self.pick_warning += transfer.queue_note
+                if transfer.sync_count:
+                    self.pick_warning += (f"转腕同步复核 {transfer.sync_count} 帧，"
+                                          f"最大沿程差 {transfer.peak_along:.3f} mm。")
             if timing:
                 try:
                     timing.finish(callback, error, self.pick_warning)
