@@ -100,7 +100,7 @@ def check_tip_floor(pose, tip_floor, center_offset, hand_radius):
     low = (pose[2] + (r @ center_offset)[2] + center_offset[2]
            - hand_radius * hypot(r[2,0], r[2,1]))
     if not low > tip_floor:
-        raise RuntimeError(f"手部下缘离桌余量 {low-tip_floor:.3f} mm，不能触及桌面。")
+        raise RuntimeError(f"手部下缘已到桌面保护线，剩余 {low-tip_floor:.3f} mm。")
 
 
 @dataclass

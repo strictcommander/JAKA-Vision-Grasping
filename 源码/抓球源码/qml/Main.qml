@@ -167,7 +167,7 @@ Window {
             Column {
                 id:status;spacing:4
                 anchors {verticalCenter:parent.verticalCenter;left:parent.left;leftMargin:56;right:stop.left;rightMargin:18}
-                Type {text:stage.info.state.text;color:stage.info.state.fg;font.weight:585;font.pixelSize:15;width:parent.width;wrapMode:Text.Wrap}
+                Type {objectName:"statusText";text:stage.info.state.text;color:stage.info.state.fg;font.weight:585;font.pixelSize:15;width:parent.width;wrapMode:Text.Wrap}
                 Type {text:"手动停止后不会自动松手或回位。遇险请按现场急停。";font.pixelSize:13;color:"#495e77"}
             }
             Pill {

@@ -39,13 +39,29 @@ Plate {
         spacing:5
         Rectangle {height:1; width:parent.width; color:"#1a223c64"}
         Item {width:1; height:2}
-        Pill {
-            width:parent.width; height:44
-            kind:"blue"; text:"自动抓取"; icon:"play"; size:16
-            objectName:"auto_btn"; enabled:side.dataView.auto_btn.enabled
-            onClicked:board.action("auto_btn")
+        Type {
+            objectName:"precheckNotice"
+            width:parent.width; wrapMode:Text.Wrap
+            font.pixelSize:14; font.weight:560; color:"#80510d"
+            text:"运动前检查会张开三指，机械臂不动"
+        }
+        Row {
+            width:parent.width; spacing:10
+            Pill {
+                width:(parent.width-parent.spacing)/2; height:44
+                kind:"quiet"; text:"运动前检查"; icon:"hand"; size:16
+                objectName:"precheck_btn"; enabled:side.dataView.precheck_btn.enabled
+                onClicked:board.action("precheck_btn")
+            }
+            Pill {
+                width:(parent.width-parent.spacing)/2; height:44
+                kind:"blue"; text:"自动抓取"; icon:"play"; size:16
+                objectName:"auto_btn"; enabled:side.dataView.auto_btn.enabled
+                onClicked:board.action("auto_btn")
+            }
         }
         Type {
+            objectName:"prep_note"
             width:parent.width; wrapMode:Text.Wrap
             font.pixelSize:13; color:side.dataView.prep_note.fg
             text:side.dataView.prep_note.text

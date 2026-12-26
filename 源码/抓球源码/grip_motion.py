@@ -214,7 +214,8 @@ class _HandTrace:
     """每次动作只保留发令前、发令后首帧、末帧及各指首末指令，随原应答送回。"""
 
     def __init__(self, action):
-        self.name = {"ready": "灵巧手连接", "activate": "预连接复核", "open": "张开", "grip": "收紧",
+        self.name = {"ready": "灵巧手连接", "prepare_open": "提前张开", "activate": "预连接复核",
+                     "open": "张开", "grip": "收紧",
                      "check_hold": "持球复核", "release": "松手", "next_ball": "换球"}[action]
         self.before = self.after = self.latest = None
         self.first, self.last = {}, {}
@@ -247,7 +248,7 @@ class _HandTrace:
         if self.after is not None and self.after is not self.latest:
             rows.append((self.after[0], self.name + "发令后首帧", self._detail(self.after[1])))
         if self.latest is not None and (not self.count or self.latest is not self.before):
-            suffix = "停稳" if self.name in ("张开", "松手") else "反馈"
+            suffix = "停稳" if self.name in ("提前张开", "张开", "松手") else "反馈"
             if error is not None or missed:
                 suffix = "前反馈" if self.latest is self.before else "末次反馈"
             rows.append((self.latest[0], self.name + suffix, self._detail(self.latest[1])))
@@ -334,6 +335,10 @@ class _Motion:
             raise RuntimeError("三指温度异常或达到保护上限。")
         if not fresh and monotonic()-start > CHECK_INTERVAL:
             raise TimeoutError("三指读数超时。")
+        # 提前张手后仍在初始位，不能把意外位移当成已出发后的正常碰球。
+        if self.state == "prepared_open" and (not self._opened(sample)
+                                              or not self.same_pose(sample["angles_deg"], self.open_angles)):
+            raise RuntimeError(f"提前张开后三指未保持张开停稳，实测 {sample['angles_deg']}°，请重新读取。")
         # 包括重连复核期间的每个有效样本。
         self._limit_fingers(sample)
         # 回程不看速度。只有至少两根原先收紧的手指明显退回张开区才判为松脱。
@@ -457,6 +462,18 @@ class _Motion:
             raise RuntimeError(f"放球后三指未保持张开，实测 {sample['angles_deg']}°。")
         return sample
 
+    def _open_baseline(self, sample):
+        self.open_angles = tuple(sample["angles_deg"])
+        self.open_pressure = tuple(sample["normal_raw_n"])
+
+    def prepare_open(self):
+        # 仅接受用户主动发起的检查。重复检查只核对已验收的状态。
+        if self.state == "prepared_open":
+            return self.monitor(verify=True)
+        sample = self.execute("open")
+        self.state = "prepared_open"
+        return sample
+
     def next_ball(self, profile, *, close_max_lead=_KEEP_LEAD):
         # 允许在初始位跳过已移出的目标。张开或松手已验收，只读复核，不发令或重复等待。
         if self.state not in ("open", "release") or self.trial is not None:
@@ -467,8 +484,7 @@ class _Motion:
         if not self._opened(sample):
             raise RuntimeError(f"换球前未保持张开停稳，实测 {sample['angles_deg']}°。")
         self.profile, self.close_max_lead = profile, lead
-        self.open_angles = tuple(sample["angles_deg"])
-        self.open_pressure = tuple(sample["normal_raw_n"])
+        self._open_baseline(sample)
         self.hold_angles = self.hold_targets = None
         self.hold_fingers = frozenset()
         self.sent = [None] * 3
@@ -732,6 +748,12 @@ class _Motion:
     def execute(self, action):
         if action == "check_hold" and self.state == "grip":
             return self.monitor(verify=True)
+        if action == "open" and self.state == "prepared_open":
+            # 待机中已经完成张开、停稳和新会话验收，本次只读复核并重取空载基线。
+            sample = self.monitor(verify=True)
+            self._open_baseline(sample)
+            self.state = "open"
+            return sample
         if (self.state, action) not in (("ready", "open"), ("open", "grip"), ("grip", "release")):
             raise RuntimeError("当前阶段不能执行这项三指动作。")
         sample = self.monitor(verify=True)
@@ -795,8 +817,7 @@ class _Motion:
                 stable = None
                 continue
             if action == "open":
-                self.open_angles = tuple(final["angles_deg"])
-                self.open_pressure = tuple(final["normal_raw_n"])
+                self._open_baseline(final)
             self.state, self.trial = action, None
             return final
 
@@ -869,9 +890,11 @@ def _worker(profile, channel, stop, pulse, alive, factory, speed, ack, tracing=F
                 if tracing:
                     motion.trace = trace = _HandTrace(action)
                 try:
-                    if standby:
-                        # 待机时子进程也禁止运动。接管只核对连接及本次首球，不自动张开。
-                        if action != "activate" or motion.state != "ready":
+                    if standby and action == "prepare_open":
+                        result = motion.prepare_open()
+                    elif standby:
+                        # 预连接与接管本身都不张手，待机时唯一允许的动作是明确请求的提前张开。
+                        if action != "activate" or motion.state not in ("ready", "prepared_open"):
                             raise RuntimeError("预连接尚未交给抓取任务，不能操作三指。")
                         first, speed, close_max_lead, callbacks = request[1]
                         profile.check_next(first)
@@ -928,6 +951,11 @@ class Gripper:
         self._close_error = None
         self.trace = self.trace_error = None
         self._standby = self._activated = self._paused = False
+        self._open_cancel = None
+
+    def _cancelled(self):
+        opening = self._open_cancel
+        return self.cancel.is_set() or (opening is not None and opening.is_set())
 
     def _publish(self, rows):
         # 日志接收端只入队。记录失败不能改变控制结果、取消标志或设备报错。
@@ -945,7 +973,7 @@ class Gripper:
         deadline = monotonic() + 15
         try:
             while not self.stop.value:
-                if self.cancel.is_set():
+                if self._cancelled():
                     raise RuntimeError("已请求停止，未继续操作三指。")
                 self.pulse.value = monotonic()
                 if self.channel.poll(0.015):
@@ -965,7 +993,7 @@ class Gripper:
                                 self.on_pause(value)
                             else:
                                 self.on_resume()
-                        if self.cancel.is_set():
+                        if self._cancelled():
                             raise RuntimeError("已请求停止，不再恢复三指动作。")
                         self.ack.value = True
                         continue
@@ -977,7 +1005,7 @@ class Gripper:
                     self.replies.put((kind, value))
                 # 等待回调或动作期间允许厂商的会话重建。机械臂在运动时若
                 # SDK 整体卡死，不能等到普通进程看门狗到期才请求机械臂停止。
-                timeout = 2.0 if paused or self.command in ("open","grip","release") else .30
+                timeout = 2.0 if paused or self.command in ("prepare_open","open","grip","release") else .30
                 if ((ready and monotonic() - self.alive.value > timeout)
                         or (not ready and monotonic() > deadline)):
                     raise RuntimeError("灵巧手进程无应答。")
@@ -990,14 +1018,14 @@ class Gripper:
                 self.replies.put(("error", self.error))
 
     def _call(self, action, data=None):
-        if self.cancel.is_set() or self.stop.value:
+        if self._cancelled() or self.stop.value:
             raise RuntimeError(self.error or "已停止，未操作三指。")
         self.command = action
         if action != "ready":
             self.channel.send((action, data) if action in ("next_ball", "activate") else action)
         name, value = self.replies.get()
         self.command = None
-        if name != action or self.cancel.is_set():
+        if name != action or self._cancelled():
             raise RuntimeError(self.error or "三指已停止或应答不匹配。")
         return value
 
@@ -1082,14 +1110,14 @@ class Gripper:
 
 
 class HandStandby:
-    """后台只读保活。一次预连接只交给一个任务，任务结束后由 Gripper 释放设备。"""
+    """自动待机只读保活。用户可明确要求提前张开，一次预连接只交给一个任务。"""
 
     def __init__(self, profile, *, factory=Hand):
         self._hand = Gripper(profile, Event(), factory=factory)
         self._hand._standby = True
         self._lock = Lock()
         self._closed = Event()
-        self._prepared = self._taken = False
+        self._prepared = self._opened = self._taken = False
 
     @property
     def error(self):
@@ -1098,10 +1126,13 @@ class HandStandby:
     def ready(self):
         # 界面轮询不等待设备、进程或准备线程。接管时由子进程另行同步复核。
         hand = self._hand
-        return (self._prepared and not self._taken and not self._closed.is_set()
+        return (self._prepared and not self._taken and not self._closed.is_set() and hand._open_cancel is None
                 and not hand._paused and not hand.stop.value and not hand.cancel.is_set()
                 and not hand.error and hand.watcher.is_alive()
                 and monotonic() - hand.alive.value <= .30)
+
+    def opened(self):
+        return self._opened and self.ready()
 
     def prepare(self):
         with self._lock:
@@ -1114,6 +1145,28 @@ class HandStandby:
                 self._closed.set()
                 raise
             self._prepared = True
+
+    def prepare_open(self, cancel):
+        """调用方已核对机械臂停在初始位。阻塞至三指张开验收完成，保留本次预连接。"""
+        with self._lock:
+            if not self.ready():
+                raise RuntimeError(self.error or "灵巧手预连接尚未就绪或已交出。")
+            if cancel.is_set():
+                raise RuntimeError("已停止，未提前张开三指。")
+            hand = self._hand
+            hand._open_cancel = cancel
+            try:
+                if self._closed.is_set():
+                    raise RuntimeError("预连接已关闭，未提前张开三指。")
+                sample = hand._call("prepare_open")
+                self._opened = True
+                return sample
+            except Exception as exc:
+                hand.error = hand.error or str(exc) or "提前张开失败，请重新读取。"
+                hand.cancel.set()
+                raise
+            finally:
+                hand._open_cancel = None
 
     def take(self, profile, cancel, *, speed=2., close_max_lead=CLOSE_MAX_LEAD,
              on_pause=None, on_resume=None):
@@ -1136,6 +1189,8 @@ class HandStandby:
 
     def close(self):
         self._closed.set()
+        if self._hand._open_cancel is not None:
+            self._hand.cancel.set()
         with self._lock:
             if self._taken:
                 return

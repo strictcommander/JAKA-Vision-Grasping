@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
+from threading import Event
 from math import dist
 from time import monotonic
 from types import MappingProxyType
@@ -12,7 +13,7 @@ from pick_clearance import Blocked
 from pick_score import ROUND_SECONDS, choose, drop_distance, estimate
 from ball_vision import MAX_DRIFT_MM, MAX_GAP_S, MIN_FRAMES, MIN_SPAN_S
 from grip_motion import Gripper
-from pick_task import (BALLS, PendingFrame, Task, UnconfirmedReturn, _camera_ready,
+from pick_task import (BALLS, PendingFrame, Task, UnconfirmedReturn, _camera_ready, _route_steps,
                        _check_drop, _fresh, at_home, plan_route, visible)
 
 
@@ -115,12 +116,15 @@ class Forecast(dict):
         self.paths = {}
         self.failures = {}
 
-    def matches(self, arm, scene):
+    def compatible(self, arm, scene):
         # 只允许已经按该组合重新预检过的球消失，格外的障碍也要逐个核对。
         left = frozenset(in_grid(scene))
         expected = {k:v for k,v in self.positions.items() if v[0] is None or k in left}
-        return (same_positions(expected,scene)
-                and all(arm.route_valid(r.path) for r in self.paths.values())
+        return same_positions(expected,scene) and all(arm.route_valid(r.path) for r in self.paths.values())
+
+    def matches(self, arm, scene):
+        left = frozenset(in_grid(scene))
+        return (self.compatible(arm,scene)
                 and all((left,n) in self.paths or (left,n) in self.failures for n in left))
 
     def schedule(self, task, names, remaining, rate, tried=()):
@@ -160,7 +164,31 @@ class TimeUp(Exception):
     """只在尚未出发时结束选序，已经开始的抓放继续遵守原有保护。"""
 
 
+def _geometry_ahead(cancel, scene, session, home, profiles, offsets, speeds):
+    """只在 CPU 上计算预计移走当前球之后的净空、悬停、转腕和往返时间。"""
+    speed,back,grip = speeds
+    plans = {}
+    for name in in_grid(scene):
+        if cancel.is_set():
+            break
+        try:
+            steps = _route_steps(None,session,home,profiles,name,scene.balls[name],scene,
+                                 speed=speed,return_speed=back,offsets=offsets)
+            for i,plan in enumerate(steps):
+                if cancel.is_set() or (i%32 == 0 and cancel.wait(.001)):
+                    return {}
+                if plan is not None:
+                    plans[name] = (plan,estimate(plan,profiles[name],speed,back,grip))
+                    break
+        except (Unreachable,Blocked):
+            # 预测场景没有可用候选，真实球位仍须重新检查。
+            continue
+    return plans
+
+
 class Automatic(Task):
+    first_only = False
+    ahead = None
     deadline = None
 
     def _check_time(self):
@@ -173,13 +201,52 @@ class Automatic(Task):
         if not at_home(arm.read(), self.home):
             raise ValueError("请先回到初始位置，再自动抓取。")
 
-    def _forecast(self, arm, scene, previous):
+    def _start_ahead(self, pool, scene, name, book, arm):
+        # 后台没有控制器或手部连接，不能签发可执行路线，也不能移动当前抓取点。
+        view = replace(scene, frame=None, balls={k:v for k,v in scene.balls.items() if k!=name})
+        if not in_grid(view) or book.matches(arm,view):
+            return
+        cancel = Event()
+        speeds = self.outbound_speed,self.return_speed,self.grip_speed
+        job = pool.submit(_geometry_ahead,cancel,view,self.session,self.home,self.profiles,self.offsets,speeds)
+        self.ahead = cancel,job,scene_positions(view),speeds
+
+    def _finish_ahead(self, scene=None):
+        if self.ahead is None:
+            return {}
+        (cancel,job,positions,speeds),self.ahead = self.ahead,None
+        cancel.set()
+        plans = job.result()
+        if (scene is None or speeds != (self.outbound_speed,self.return_speed,self.grip_speed)
+                or not same_positions(positions,scene)):
+            return {}
+        if self.log is not None:
+            self.log.event("后台预排",f"已计算 {len(plans)} 条几何候选，回位后复核六轴")
+        return plans
+
+    def _forecast(self, arm, scene, previous, tried=()):
         speeds = self.outbound_speed,self.return_speed
-        if isinstance(previous,Forecast) and previous.speeds == speeds and previous.matches(arm,scene):
-            return previous
+        hints = self._finish_ahead(scene)
+        initial = frozenset(in_grid(scene))
+
+        def enough(book):
+            if not (self.first_only or self.deadline is not None):
+                return False
+            for name in initial:
+                item = book.paths.get((initial,name))
+                if item is None or name in tried:
+                    continue
+                duration = estimate(item.plan,self.profiles[name],*speeds,self.grip_speed,rate=arm.speed_ratio)
+                remaining = ROUND_SECONDS if self.deadline is None else self.deadline-monotonic()
+                if duration.lift <= remaining:
+                    return True
+            return False
+
+        if isinstance(previous,Forecast) and previous.speeds == speeds:
+            if previous.matches(arm,scene) or (previous.compatible(arm,scene) and enough(previous)):
+                return previous
         book = Forecast(scene,speeds)
         checks = Checks(arm,self)
-        initial = frozenset(in_grid(scene))
         pending = [initial]
         done = set()
         while pending:
@@ -188,21 +255,48 @@ class Automatic(Task):
                 continue
             done.add(left)
             view = replace(scene,balls={k:b for k,b in scene.balls.items() if not b.inside or k in left})
-            for name in in_grid(view):
-                self._check_time()
-                key = left,name
-                try:
-                    target = visible(view,name,now=view.at)
-                    plan = plan_route(checks, self.session, self.home, self.profiles, name, target, view,
-                                      speed=self.outbound_speed,return_speed=self.return_speed,offsets=self.offsets)
-                except (Blocked,Unreachable) as exc:
-                    book.failures[key] = str(exc)
-                    continue
-                item = Route.from_scene(view,name,plan,checks.path)
-                book.paths[key] = item
-                if left == initial:
-                    book[name] = item
-                pending.append(left-{name})
+            names = list(in_grid(view))
+            if left == initial and hints:
+                names.sort(key=lambda n: hints[n][1].release if n in hints else float("inf"))
+            # 已试过的球留到其余球确实不可抓时再考虑，避免漏抓后独占全轮。
+            for retry in (False,True):
+                searches = {}
+                for name in names:
+                    if (name in tried) != retry:
+                        continue
+                    self._check_time()
+                    try:
+                        target = visible(view,name,now=view.at)
+                        hint = hints[name][0] if left==initial and name in hints else None
+                        searches[name] = plan_route(checks,self.session,self.home,self.profiles,name,target,view,
+                            speed=speeds[0],return_speed=speeds[1],offsets=self.offsets,incremental=True,hint=hint)
+                    except (Blocked,Unreachable) as exc:
+                        book.failures[left,name] = str(exc)
+                # 在同一控制器线程交替推进，成功时 take_route 已取走本球完整的预检队列。
+                while searches:
+                    for name,steps in tuple(searches.items()):
+                        self._check_time()
+                        if enough(book):
+                            return book
+                        try:
+                            plan = next(steps)
+                        except (Blocked,Unreachable) as exc:
+                            del searches[name]
+                            book.failures[left,name] = str(exc)
+                            continue
+                        if plan is None:
+                            continue
+                        del searches[name]
+                        item = Route.from_scene(view,name,plan,checks.path)
+                        book.paths[left,name] = item
+                        if left == initial:
+                            book[name] = item
+                        if enough(book):
+                            return book
+                        if not self.first_only and self.deadline is None:
+                            pending.append(left-{name})
+            if self.deadline is not None or self.first_only:
+                break
         if not book and initial:
             raise Blocked("没有可抓路线。" + " ".join(dict.fromkeys(book.failures.values())))
         return book
@@ -222,6 +316,46 @@ class Automatic(Task):
                     note.append(f"已核对 {len(book.paths)} 条路线")
                     return book
             return self._forecast(arm,scene,previous)
+
+    def check_before_motion(self, routes, preparing=None):
+        """只供用户主动点击。先验首条往返，再在初始位张手，绝不装载或执行机械臂路径。"""
+        if not self.standby or not self.standby.status()[1]:
+            raise ValueError("请确认设备连接并回到初始位置。")
+        self.first_only = True
+        with self.standby.timed("运动前检查") as note:
+            if preparing is not None:
+                routes = preparing.result()
+            self.check()
+            scene,names = self.inspect(BoardCheck(0.))
+            if not names:
+                raise ValueError("九宫格内没有稳定识别的球。")
+            if isinstance(routes,Forecast) and not same_positions(routes.positions,scene):
+                routes = {}
+            with Arm(self.home,self.stop,speed=self.outbound_speed,connection=self.connection) as arm:
+                self._at_home(arm)
+                if not arm.watchdog_ready:
+                    raise ValueError("原机械臂连接已失效，请重新读取。")
+                book = self._forecast(arm,scene,routes)
+
+                def verify():
+                    self.check()
+                    self._at_home(arm)
+                    current = self.camera()
+                    if (not available(current) or not same_positions(book.positions,current)
+                            or not book.compatible(arm,current) or not arm.watchdog_ready):
+                        raise ValueError("球位或连接已变化，请重新检查。")
+                    if not book.schedule(self,names,ROUND_SECONDS,arm.speed_ratio).order:
+                        raise ValueError("按当前速度预计两分钟内无法提起首球。")
+
+                arm.check_mode()
+                verify()
+                self.report("正在张开三指，机械臂保持不动。")
+                self.standby.hand.prepare_open(self.stop)
+                verify()
+                if not self.standby.hand.opened():
+                    raise ValueError("三指未保持张开，请重新读取。")
+                note.append("首球往返已核对，三指已张开")
+                return book
 
     def automatic(self, routes, preparing=None):
         if self.deadline is None:
@@ -248,7 +382,7 @@ class Automatic(Task):
 
     def _automatic(self, routes, preparing):
         if preparing is not None:
-            self._step("等待三球预检")
+            self._step("等候首球预检")
             _,pending = wait([preparing],timeout=max(0.,self.deadline-monotonic()))
             if pending:
                 # 此时只读预检还没结束，先等它交还机械臂连接。
@@ -265,11 +399,19 @@ class Automatic(Task):
         if not names:
             raise ValueError("九宫格内没有稳定识别的球。")
         self._step("复核机械臂预连接" if self.standby else "连接机械臂")
-        with Arm(self.home, self.stop, speed=self.outbound_speed, connection=self.connection) as arm:
+        with (Arm(self.home, self.stop, speed=self.outbound_speed, connection=self.connection) as arm,
+              ThreadPoolExecutor(max_workers=1, thread_name_prefix="只读状态") as reader):
+            self.reader = reader
             # 进入会话时刚完成整套停稳、位姿、关节和正解检查，直接验这次实测起点。
             if not at_home(arm.origin(), self.home):
                 raise ValueError("请先回到初始位置，再自动抓取。")
-            self._verify_connection(arm)
+            # 已提前张手时，接管只读反馈。模式复核与手部、相机复核重叠，出发前仍须通过。
+            opened = (self.standby is not None and arm.watchdog_ready
+                      and self.standby.hand.opened() is True)
+            if opened:
+                mode = arm.read_mode_while_opening(reader)
+            else:
+                self._verify_connection(arm)
             self._step("复核已规划路径")
             book = self._forecast(arm,scene,routes)
             order = self._selection(arm,book,names)
@@ -306,16 +448,27 @@ class Automatic(Task):
             if self.log is not None:
                 hand.trace = self.log.hand_event
             try:
-                with hand, ThreadPoolExecutor(max_workers=1, thread_name_prefix="只读状态") as reader:
-                    self.reader = reader
-                    self._step("张开前检查")
+                with hand:
+                    self._step("复核初始位" if opened else "张开前检查")
                     self._at_home(arm)
-                    self._step("张开三指")
-                    mode = arm.read_mode_while_opening(reader)
-                    hand.open()
-                    mode.result()
+                    board = None
+                    if opened:
+                        self._step("复核现场和三指张开状态")
+                        board = self.inspect(BoardCheck(0.))
+                        mode.result()
+                        # 等模式期间持续监测开度，临出发才读取空载压力基线。
+                        hand.open()
+                    else:
+                        self._step("张开三指")
+                        mode = arm.read_mode_while_opening(reader)
+                        hand.open()
+                        mode.result()
                     arm.wait_hand()
-                    return self._rounds(arm,hand,names,book,order[0])
+                    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="后续几何规划") as pool:
+                        try:
+                            return self._rounds(arm,hand,names,book,order[0],pool,board)
+                        finally:
+                            self._finish_ahead()
             except InterruptedError as exc:
                 if hand.error and not hand.error.startswith("已请求停止"):
                     raise RuntimeError(hand.error) from exc
@@ -341,7 +494,7 @@ class Automatic(Task):
             return scene, None
         return self.inspect(acquire)
 
-    def _rounds(self, arm, hand, names, book, profile):
+    def _rounds(self, arm, hand, names, book, profile, pool, board=None):
         attempts = uncertain = 0
         round_no = 1
         tried = set()
@@ -351,13 +504,21 @@ class Automatic(Task):
             self.check()
             self._check_time()
             self._step("复查九宫格", f"第 {round_no} 轮")
-            scene,names = self.inspect(BoardCheck(since))
+            if board is None:
+                scene,names = self.inspect(BoardCheck(since))
+            else:
+                # 若等待模式期间相机已更新，必须在新帧上再次核对球位。
+                previous,_ = board
+                board = None
+                scene,names = self.inspect(lambda live: (_grid_view(live), available(live)))
+                if not same_positions(scene_positions(previous),scene):
+                    scene,names = self.inspect(BoardCheck(since))
             if not names:
                 break
             if tried.issuperset(names):
                 tried.clear()
                 round_no += 1
-            book = self._forecast(arm,scene,book)
+            book = self._forecast(arm,scene,book,tried)
             order = self._selection(arm,book,names,tried)
             if not order:
                 reasons = [book.failures[(frozenset(names),n)] for n in names
@@ -365,7 +526,7 @@ class Automatic(Task):
                 why = " ".join(reasons) if len(reasons)==len(names) else "剩余时间预计不够再提起一球。"
                 return UnconfirmedReturn(f"已完成 {attempts} 次抓放，{uncertain} 次未确认抓稳。{why}")
             name = order[0]
-            self.more_in_round = len(order)>1
+            self.more_in_round = len(names)>1
             route = book.paths[frozenset(names),name]
             if self.log is not None:
                 self.log.select_ball(round_no,BALLS[name],route.cell)
@@ -405,6 +566,7 @@ class Automatic(Task):
                     raise ChangedBeforeDeparture
                 visible(latest,name)
                 _check_drop(self.session,self.home,latest.balls,name)
+            self._start_ahead(pool,scene,name,book,arm)
             arm.before_departure = departure
             try:
                 result = self._execute_pick(arm,hand,route.plan,name,scene.balls[name],tag)

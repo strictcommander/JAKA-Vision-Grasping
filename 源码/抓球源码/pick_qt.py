@@ -191,7 +191,7 @@ class Console(original.Console):
         self.ready = Value(False)
         self.labels = {}
         for name in ("meta","cam","state","xyz","rpy","route","tip","prep_note",
-                     "edit_offsets","record","go_home","auto_btn","calibrate","reload",
+                     "edit_offsets","record","go_home","precheck_btn","auto_btn","calibrate","reload",
                      "arm_check","cancel_btn","logs_btn"):
             self.labels[name] = Item()
             setattr(self,name,self.labels[name])
@@ -199,6 +199,7 @@ class Console(original.Console):
         self.meta.config(text="正在读取联合标定…",fg=original.MUTED)
         self.state.config(text="正在载入参数")
         self.cam.config(text="等待相机",fg=original.MUTED)
+        self.precheck_btn.config(state="disabled")
         self.prep_note.config(text="正在读取标定和参数",fg=original.MUTED)
         self.rows = {k:(Item("—"),Item("等待识别"),Item()) for k in original.BALLS}
         self.locations = {k:Item("—") for k in original.BALLS}
@@ -223,7 +224,8 @@ class Console(original.Console):
     def view(self):
         result = {key:it.data for key,it in self.labels.items()}
         # 主画面仅展示任务进程。单球的名称和格号取自本次任务锁定的目标。
-        route = ""
+        # 运动前检查不创建抓取日志，仍要在画面下方显示当前步骤。
+        route = self.route_note if self.checking else ""
         if self.route_note and self.active_log is not None:
             _, name, cell = self.active_log.info[:3]
             route = (f"{name}   ·   第 {cell} 格    下降抓取  →  抬起  →  回位放球"
@@ -328,6 +330,9 @@ class Dashboard(QObject):
                 c.controls()
             elif name=="edit_offsets":
                 self.open_editor()
+            elif name=="precheck_btn":
+                # 控制器核实现场授权后执行检查和张手。机械臂出发另由自动抓取触发。
+                c.check_before_motion()
             else:
                 actions = {"reload":c.restart,"logs_btn":c.open_logs,"record":c.record_home,
                            "calibrate":c.calibration,"go_home":lambda:c.begin(None),

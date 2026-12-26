@@ -19,6 +19,16 @@ PALM_RADIUS = PALM_SIDE / sqrt(2.)
 HAND_RADIUS = 107.
 HAND_LENGTH = PALM_HEIGHT + FINGER_LENGTH
 TRAVEL_RESERVE = 2. * FEEDBACK_MM
+SWEEP_STEP = radians(4.)
+BIG_BALL_GAP = 5.
+
+
+def tip_limit(name, offsets):
+    """竖直指尖基准仍由原标定给出，棒球和网球额外留出离桌间隙。"""
+    table = getattr(offsets,"tip_floor_mm",None)
+    if table is None:
+        return None
+    return table + (BIG_BALL_GAP if name in ("baseball","tennis") else 0.)
 
 
 class Blocked(ValueError):
@@ -63,7 +73,7 @@ def _sweep(start, end, offset):
     angle = float(np.linalg.norm(axis))
     if angle >= np.pi-1e-8:
         raise Unreachable("两姿态相差 180°，转腕方向不唯一。")
-    n = max(1,ceil(angle/radians(4.)))
+    n = max(1,ceil(angle/SWEEP_STEP))
     # 旋转点到转轴的距离不超过到工具点的距离。按二阶导数界补偿弦与弧的差。
     sag = (angle/n)**2 / 8
     radius = float(np.linalg.norm(offset))
@@ -108,11 +118,15 @@ class GraspSpace:
         self.z = z
         self.floor = z + DIAMETER[name]
         self.table = getattr(offsets, "tip_floor_mm", None)
+        self.limit = tip_limit(name,offsets)
+        self.big = name in ("baseball","tennis")
         mount = getattr(offsets, "finger_yaw_deg", None)
         self.fingers = tuple(_fingers(mount)) if mount is not None else ()
         # 未知台面基准时只允许原先的正抓高度。不能据联合标定的 TCP 高度推算桌面。
         if self.table is not None and z <= self.table:
             raise Blocked(f"{BALLS[name]}抓取 Z 不高于指尖基准 Z，请核对高度。")
+        if self.big and self.limit is not None and z <= self.limit:
+            raise Blocked(f"{BALLS[name]}最低指尖离桌须留出 {BIG_BALL_GAP:g} mm，请核对高度。")
         self.gap = z-self.table if self.table is not None else 0.
         self.angle_error = 2.*sin(radians(FEEDBACK_DEG)/2)*(float(np.linalg.norm(self.offset))+HAND_RADIUS)
         self.margin = MAX_DRIFT_MM + TRAVEL_RESERVE + self.angle_error + max(t["max_mm"], t["check_mm"])
@@ -138,8 +152,13 @@ class GraspSpace:
         # 实测离桌余量不足时不通过降低抓取点或抬高球心来凑倾角。
         if not 0. <= angle <= MAX_PICK_TILT:
             return False
-        return angle == 0 or (self.table is not None and
-                              self.gap > HAND_RADIUS*sin(radians(angle)) + FEEDBACK_MM + self.angle_error)
+        if angle == 0:
+            return True
+        if self.table is None:
+            return False
+        # 同时满足规划离桌要求和原有误差保护，执行中独立检查每次实测下缘。
+        low = self.z - HAND_RADIUS*sin(radians(angle))
+        return low > self.limit and low > self.table + FEEDBACK_MM + self.angle_error
 
     def clearance(self, r):
         """返回最小间隙。固定姿态竖直移动，水平投影覆盖下降、收紧和提起的全过程。"""
@@ -162,23 +181,40 @@ class GraspSpace:
                 best = min(best, hypot(x,y)-HAND_RADIUS-extent-radius)
         return best-self.margin
 
-    def straightening_clear(self, gap, degrees_tilt, rise):
-        """悬停时倾斜，降到球心时回正。对同一水平转轴的整段运动取几何上界。"""
-        if self.table is None or not 0. < degrees_tilt <= MAX_PICK_TILT:
+    def approach_rise(self, tilt):
+        # 横移插值的弧弦误差也会作用于悬停端点，预留其上界，不改变抓取点。
+        arc = (float(np.linalg.norm(self.offset))+HAND_RADIUS+HAND_LENGTH)*SWEEP_STEP**2/8.
+        return self.min_rise(tilt) + arc
+
+    def straightening_clear(self, gap, degrees_tilt, rise, end_tilt=0.):
+        """悬停与抓取绕同一水平轴。按整段连续姿态验证下降及原路提起。"""
+        if (self.table is None or not 0. <= end_tilt < degrees_tilt <= MAX_PICK_TILT
+                or not self.allowed_tilt(end_tilt)):
             return False
-        angle = radians(degrees_tilt)
+        angle, start = radians(degrees_tilt), radians(end_tilt)
+        change = angle-start
         radius = float(np.linalg.norm(self.offset))
-        # 三指中心两端已对齐，补偿直线和旋转圆弧之间的最大偏差。
-        sag = radius * angle**2 / 8.
-        # 从最低点反向看，中心上升量始终大于偏心误差与最外指下沉量。
-        if rise <= HAND_RADIUS*angle + radius*angle**2/2.:
+        sag = radius * change**2 / 8.
+        # 从抓取端反向看，最低下缘向上单调，故整段最低点在抓取端。
+        climb = rise - HAND_RADIUS*change
+        if climb <= radius*change**2/2.:
             return False
         if not self.neighbors:
             return True
-        # 方掌最低面高于所有邻球时，只需计算手指。否则按整个手的长度计算。
         palm = self.gap + FINGER_LENGTH*cos(angle) - PALM_RADIUS*sin(angle) - sag
-        length = FINGER_LENGTH if all(palm > 2*r+self.margin for _,_,r in self.neighbors) else HAND_LENGTH
-        return gap > length*sin(angle) + HAND_RADIUS*(1.-cos(angle)) + sag
+        top = max(2*r for _,_,r in self.neighbors) + self.margin
+        if palm <= top:
+            shift = HAND_LENGTH*sin(angle)
+        else:
+            shift = FINGER_LENGTH*sin(angle)
+            if self.big:
+                # t 从抓取端 0 到悬停端 1。只计算不高于邻球顶面及误差带的指段。
+                # 其侧移上界为 (h-climb*t)*(start+change*t)/cos(angle)，
+                # 来自轴向高度下界和 sin(x) <= x。取抛物线在整个区间的最大值。
+                h = max(0.,top-self.gap+HAND_RADIUS*sin(start)+sag)
+                t = min(1.,max(0.,.5*(h/climb-start/change)))
+                shift = min(shift,(h-climb*t)*(start+change*t)/cos(angle))
+        return gap > shift + HAND_RADIUS*(1.-cos(angle)) + sag
 
     def min_rise(self, tilt):
         """由悬停端点处的手部投影求必要升高量。整段扫掠另行检查。"""
@@ -198,7 +234,7 @@ class GraspSpace:
                 if min(a[2],b[2]) < self.floor+TRAVEL_RESERVE-1.e-8:
                     return False
             for left,right,z0,z1,error in _sweep(a,b,self.offset):
-                if self.table is not None and min(z0,z1) <= self.table+TRAVEL_RESERVE+self.angle_error:
+                if self.limit is not None and min(z0,z1) <= self.limit+TRAVEL_RESERVE+self.angle_error:
                     return False
                 for xy,diameter,own in self.obstacles:
                     floor = self.z + diameter + TRAVEL_RESERVE + self.angle_error

@@ -20,7 +20,7 @@ from heights import _receive
 from pick_offsets import DEFAULTS
 from pick_score import segment_seconds
 from pick_clearance import (Blocked, GraspSpace, HAND_RADIUS, TRAVEL_RESERVE, _sweep, _overlap,
-                            inclined_rpy)
+                            inclined_rpy, tip_limit)
 from registration import write_new, stamp
 
 GAP = 20
@@ -367,8 +367,24 @@ def _returns(plan, raised, diameter, speed):
 
 
 def plan_route(arm, session, home, profiles, name, target, scene=None, *,
-               speed=MotionSpeed(), return_speed=None, offsets=DEFAULTS):
+               speed=MotionSpeed(), return_speed=None, offsets=DEFAULTS, incremental=False, hint=None):
+    """手动一次求解，自动交替推进各球。只有整条往返预检通过后才产出计划。"""
+    if arm is None:
+        raise ValueError("执行路线必须由机械臂完成预检。")
+    steps = _route_steps(arm,session,home,profiles,name,target,scene,
+                         speed=speed,return_speed=return_speed,offsets=offsets,hint=hint)
+    if incremental:
+        return steps
+    return next(plan for plan in steps if plan is not None)
+
+
+def _route_steps(arm, session, home, profiles, name, target, scene=None, *,
+                 speed, return_speed, offsets, hint=None):
     """先筛去碰桌、碰邻球的姿态，再按最小倾角、指缝间隙和往返耗时规划。"""
+    # 仅后台几何预算可以不带控制器。候选不能交给运动执行，必须回位后重新验算。
+    def can_reach(pose):
+        return arm is None or arm.can_reach(pose)
+
     grasp_xy = pick_xy(session,target,name,offsets)
     preview = _plan_at(session,home,profiles,name,grasp_xy,None,offsets)
     balls = scene.balls if scene is not None else {}
@@ -400,14 +416,23 @@ def plan_route(arm, session, home, profiles, name, target, scene=None, *,
                 diff = abs((yaw-ref+180)%360-180)
                 cost = sum(max(0.,abs(delta)/wrist-seconds) for seconds,wrist in times)
                 options.append(((-gap,cost,diff,abs(delta)),rpy))
-        return sorted(options,key=lambda v:v[0])
+        ordered = sorted(options,key=lambda v:v[0])
+        if hint is not None:
+            # 只调整搜索顺序，所有净空、姿态与六轴检查都重新执行。
+            ordered.sort(key=lambda item:item[1] != hint.pick[3:])
+        return ordered
+
+    # 只保留当前球、当前起点下已通过的底部姿态，不重复查询相同逆解。
+    bottoms = {}
 
     def paths(options):
         direct = []
         for _, rpy in options:
+            yield None
             plan = _pose_plan(origin,recorded,diameter,space.center,space.offset,space.z,rpy)
-            if plan.pick[2] <= 0 or not arm.can_reach(plan.pick):
+            if plan.pick[2] <= 0 or not can_reach(plan.pick):
                 continue
+            bottoms[rpy] = plan
             # 只允许向上寻找更多净空，不得把悬停高度降到移动下限之下。
             upper = max(raised[2],plan.hover[2]+diameter)
             levels = iter(reversed(tuple(_levels(upper,plan.hover[2]))))
@@ -415,8 +440,9 @@ def plan_route(arm, session, home, profiles, name, target, scene=None, *,
             for z in levels:
                 if z < minimum-1.e-8:
                     continue
+                yield None
                 hover = elevated(plan.pick,z)
-                if arm.can_reach(hover):
+                if can_reach(hover):
                     first = replace(plan,hover=hover)
                     yield first
                     direct.append((first,levels))
@@ -434,41 +460,73 @@ def plan_route(arm, session, home, profiles, name, target, scene=None, *,
 
     if not space.travel_clear((raised,),lift_from=origin):
         raise Blocked("初始位或原地升降时，手指与台面或球的间隙不足。")
-    if preview.via and not arm.can_reach(raised):
+    if preview.via and not can_reach(raised):
         raise Unreachable("初始位无法原地抬高到横移下限。")
-    # 若竖直抓取点可达、上方净空处不可达，在高处倾斜并在下降中回正。
-    # 两端都按同一三指中心补偿，提起时沿同一段反向通过。
-    def straightening(options, higher=False):
+    def approach_levels(high, minimum, higher):
+        # 即使只有目标球，倾斜时也可能需要更高的悬停点。乒乓球保持原来的高度档。
+        first = high.hover[2]
+        required = high.pick[2]+minimum
+        if not higher:
+            if space.big or first >= required-1.e-8:
+                yield max(first,required) if space.big else first
+            return
+        if not space.big and first >= required-1.e-8:
+            return
+        top = max(raised[2],first+diameter)
+        for z in reversed(tuple(_levels(top,first))):
+            if space.big and z > max(first,required)+1.e-8:
+                yield z
+            elif not space.big and z >= required-1.e-8:
+                yield z
+                return
+
+    # 高处斜入、低处减小倾角。两端保持同一三指中心，提起时逆向通过同一路段。
+    def straightening(options, higher=False, tilted_only=False):
         if space.table is None:
             return
+        ends = [a for a in range(1,int(MAX_PICK_TILT)) if space.big and space.allowed_tilt(a)]
         low = []
         for rank,rpy in options:
-            base = _pose_plan(origin,recorded,diameter,space.center,space.offset,space.z,rpy)
-            if arm.can_reach(base.pick):
-                low.append((-rank[0],base))
+            upright = bottoms.get(rpy)
+            if tilted_only == (upright is not None):
+                continue
+            yaw = rpy[2]
+            for direction in range(0,360,45):
+                # 固定倾角已经穷举过时，只扩展有可达抓取点的方向。
+                if tilted_only and not any(inclined_rpy(yaw,a,direction) in bottoms for a in ends):
+                    continue
+                low.append((-rank[0],upright,yaw,direction))
         for angle in range(1,int(MAX_PICK_TILT)+1):
-            minimum = space.min_rise(sin(radians(angle)))
-            for gap,base in low:
-                for direction in range(0,360,45):
-                    rpy = inclined_rpy(base.pick[5],angle,direction)
-                    high = _pose_plan(origin,recorded,diameter,space.center,space.offset,space.z,rpy)
-                    hover = high.hover
-                    rise = hover[2]-high.pick[2]
-                    if higher:
-                        # 邻球挡住最低悬停点时，在能越过它的首个高度档核对回正路径。
-                        if rise >= minimum-1.e-8:
-                            continue
-                        upper = max(raised[2],hover[2]+diameter)
-                        z = next((v for v in reversed(tuple(_levels(upper,hover[2])))
-                                  if v-high.pick[2] >= minimum),None)
-                        if z is None:
-                            continue
-                        hover = elevated(hover,z)
-                        rise = z-high.pick[2]
-                    if rise < minimum-1.e-8 or not space.straightening_clear(gap,angle,rise):
+            tilt = sin(radians(angle))
+            minimum = space.approach_rise(tilt) if space.big else space.min_rise(tilt)
+            for gap,upright,yaw,direction in low:
+                rpy = inclined_rpy(yaw,angle,direction)
+                high = _pose_plan(origin,recorded,diameter,space.center,space.offset,space.z,rpy)
+                for z in approach_levels(high,minimum,higher):
+                    rise = z-high.pick[2]
+                    if not space.straightening_clear(gap,angle,rise):
                         continue
-                    if arm.can_reach(hover):
-                        yield Plan(hover,base.pick,origin,base.via)
+                    yield None
+                    hover = elevated(high.hover,z)
+                    if not can_reach(hover):
+                        continue
+                    for end in reversed(ends):
+                        if end >= angle or not space.straightening_clear(gap,angle,rise,end):
+                            continue
+                        last = inclined_rpy(yaw,end,direction)
+                        bottom = bottoms.get(last)
+                        if bottom is None and not tilted_only:
+                            if space.clearance(_rotation(last)) <= 0:
+                                continue
+                            bottom = _pose_plan(origin,recorded,diameter,space.center,space.offset,space.z,last)
+                            yield None
+                            if bottom.pick[2] <= 0 or not can_reach(bottom.pick):
+                                continue
+                            bottoms[last] = bottom
+                        if bottom is not None:
+                            yield Plan(hover,bottom.pick,origin,bottom.via)
+                    if upright is not None:
+                        yield Plan(hover,upright.pick,origin,upright.via)
 
     def candidates():
         nonlocal clear
@@ -482,38 +540,50 @@ def plan_route(arm, session, home, profiles, name, target, scene=None, *,
             options = orientations(tilt)
             clear = clear or bool(options)
             yield from paths(options)
-        if space.neighbors:
+        if space.big and space.allowed_tilt(1.):
+            # 正抓点本身没有逆解时，仍可尝试不同的悬停倾角与抓取倾角。
+            yield from straightening(upright,tilted_only=True)
+        if space.neighbors or space.big:
             yield from straightening(upright,higher=True)
+            if space.big and space.allowed_tilt(1.):
+                yield from straightening(upright,higher=True,tilted_only=True)
 
     failure = None
     clear = False
     for plan in candidates():
+        # 每个球可在候选之间让出控制权，整条路线的预检始终连续执行。
+        yield None
+        if plan is None:
+            continue
         try:
             # 升高的起点已检查，低处原地升降不计作横移。
             points = (raised,*plan.via[len(preview.via):],plan.hover)
             if not space.travel_clear(points):
                 continue
-            if not all(arm.can_reach(q) for q in points[1:]):
+            if not all(can_reach(q) for q in points[1:]):
                 continue
-            if not all(_screen(arm,a,b) for a,b in zip(points,points[1:])):
+            if arm is not None and not all(_screen(arm,a,b) for a,b in zip(points,points[1:])):
                 continue
         except Unreachable as exc:
             failure = exc
             continue
         for route in _returns(plan,raised,diameter,back):
+            yield None
             try:
                 if route != plan.inbound():
                     lift = route[0]
                     if not space.travel_clear((lift,raised)):
                         continue
-                    if lift != plan.hover and not arm.can_reach(lift):
+                    if lift != plan.hover and not can_reach(lift):
                         continue
-                    if not _screen(arm,lift,raised):
+                    if arm is not None and not _screen(arm,lift,raised):
                         continue
                 selected = replace(plan,back=route)
                 # 按用时逐一预检，执行和自动计时共用通过的整条路线。
-                arm.preflight(selected.points(),home_end=True)
-                return selected
+                if arm is not None:
+                    arm.preflight(selected.points(),home_end=True)
+                yield selected
+                return
             except Unreachable as exc:
                 failure = exc
     if failure:
@@ -576,8 +646,8 @@ class Task:
             arm.timing = self.log.motion
         arm.move(pose, outbound=outbound)
 
-    def _guard_segment(self, arm, **limits):
-        table = getattr(self.offsets,"tip_floor_mm",None)
+    def _guard_segment(self, arm, name, **limits):
+        table = tip_limit(name,self.offsets)
         if table is not None:
             limits.update(tip_floor=table, center_offset=self.session.result["tcp_to_center_tool_mm"],
                           hand_radius=HAND_RADIUS)
@@ -655,7 +725,7 @@ class Task:
             self._step("结束会话")
         return "已回到初始位置，六个关节角一致。"
 
-    def _return_from_pick(self, arm, hand, plan, tag, *, floor, missed):
+    def _return_from_pick(self, arm, hand, plan, tag, *, name, floor, missed):
         # 未确认抓稳时先核实仍在原抓取点，不对故障、取消或未知停点启动回位。
         self._step("准备回程", tag)
         self.inspect(_camera_ready)
@@ -675,15 +745,15 @@ class Task:
             hand.check_hold()
             arm.wait_hand()
             if i == 0:
-                self._guard_segment(arm,vertical=True,arrival_floor=floor)
+                self._guard_segment(arm,name,vertical=True,arrival_floor=floor)
                 title = "保持手指，垂直抬起" if missed else "垂直提起"
             else:
                 self.inspect(_camera_ready)
                 if pose == plan.home and pose[2] < floor + TRAVEL_RESERVE:
-                    self._guard_segment(arm)
+                    self._guard_segment(arm,name)
                     title = "已回到放球点上方，原地恢复初始高度"
                 else:
-                    self._guard_segment(arm,floor_mm=floor)
+                    self._guard_segment(arm,name,floor_mm=floor)
                     title = "按预检路线返回，同步恢复初始高度和姿态"
             self.report(f"{tag}   {title}")
             self._move(arm, pose, "垂直抬起" if i == 0 else "回程移动")
@@ -707,8 +777,9 @@ class Task:
     def _execute_pick(self, arm, hand, plan, name, target, tag):
         """手动、自动共用同一组已预检的运动和抓放指令。"""
         floor = pick_z(self.profiles,name,self.offsets) + DIAMETER[name]
-        tilt = max(pick_tilt_deg(pose[3:]) for pose in (plan.hover,plan.pick))
-        note = f"横移最低 Z {floor:.3f} mm，悬停 Z {plan.hover[2]:.3f} mm，抓取倾角 {tilt:.1f}°"
+        high, low = (pick_tilt_deg(pose[3:]) for pose in (plan.hover,plan.pick))
+        note = (f"横移最低 Z {floor:.3f} mm，悬停 Z {plan.hover[2]:.3f} mm，"
+                f"悬停倾角 {high:.1f}°，抓取倾角 {low:.1f}°")
         if self.log is not None:
             self.log.event("抓取姿态",note)
             back = plan.inbound()
@@ -720,10 +791,10 @@ class Task:
             if lifting:
                 if pose[:2]+pose[3:] != plan.home[:2]+plan.home[3:]:
                     raise RuntimeError("初始位低，须先保持姿态原地升高。")
-                self._guard_segment(arm,arrival_floor=floor)
+                self._guard_segment(arm,name,arrival_floor=floor)
                 self.report(f"{tag}   先原地升高到横移高度")
             else:
-                self._guard_segment(arm,floor_mm=floor)
+                self._guard_segment(arm,name,floor_mm=floor)
                 self.report(f"{tag}   前往{BALLS[name]}上方，{note}")
             self._move(arm, pose, "原地升高" if lifting else "去程移动", outbound=not lifting)
             self._step("去程复核" if pose != plan.hover else "下降前复核")
@@ -734,14 +805,14 @@ class Task:
         except ValueError as exc:
             raise ValueError(f"未下降。{exc}") from exc
         self.check()
-        self.report(f"第 {target.cell} 格   自动垂直下降至 Z {plan.pick[2]:.3f} mm")
-        self._guard_segment(arm,vertical=True)
+        self.report(f"第 {target.cell} 格   下降至 Z {plan.pick[2]:.3f} mm，抓取倾角 {low:.1f}°")
+        self._guard_segment(arm,name,vertical=True)
         self._move(arm, plan.pick, "垂直下降")
         self._step("收紧前检查")
         self.check()
         self.report(f"{BALLS[name]}收紧中，先受阻的手指保持，其余继续收紧，等待三指分别确认")
         current = arm.read()["actual_position"]
-        table = getattr(self.offsets,"tip_floor_mm",None)
+        table = tip_limit(name,self.offsets)
         if table is not None:
             check_tip_floor(current,table,self.session.result["tcp_to_center_tool_mm"],HAND_RADIUS)
         if pick_tilt_deg(current[3:]) > MAX_PICK_TILT + 1.e-12:
@@ -758,7 +829,7 @@ class Task:
             if not isinstance(reason, str) or not reason.strip():
                 raise RuntimeError("抓取结果不明确，未自动撤回。")
             tag = f"{BALLS[name]}未确认抓稳（{reason}）"
-            self._return_from_pick(arm, hand, plan, tag, floor=floor, missed=True)
+            self._return_from_pick(arm, hand, plan, tag, name=name, floor=floor, missed=True)
             return UnconfirmedReturn(f"{tag}，已按预检路线回到初始位置并松手。")
         if result.get("stable_fingers") != FINGERS:
             raise RuntimeError("三指收紧复核结果不完整，未自动撤回。")
@@ -772,7 +843,7 @@ class Task:
         if result["angle_mismatch"]:
             values = " / ".join(f"{v:g}°" for v in result["angles_deg"])
             tag += f"   三指实测 {values}，与标定有偏差"
-        self._return_from_pick(arm, hand, plan, tag, floor=floor, missed=False)
+        self._return_from_pick(arm, hand, plan, tag, name=name, floor=floor, missed=False)
         return f"{BALLS[name]}抓放指令完成，{tag}，已回初始位置。"
 
     def pick(self, name, selected):

@@ -80,6 +80,8 @@ def open_data(root, model):
 
 class Console:
     standby = cleaning = None
+    checking = False
+    checked_speeds = None
     pending_height = None
     device_issue = release_error = ""
 
@@ -184,8 +186,12 @@ class Console:
         tk.Frame(card,bg=LINE,height=max(1,p(1))).pack(fill="x")
         self.settings = build_settings(self, card)
         tk.Frame(card,bg=LINE,height=max(1,p(1))).pack(fill="x")
-        self.auto_btn = self.button(card,"自动抓取",lambda:self.begin("auto"),True,size=16,pady=9)
-        self.auto_btn.pack(fill="x",pady=(p(7),p(4)))
+        actions = tk.Frame(card,bg=WHITE)
+        actions.pack(fill="x",pady=(p(7),p(4)))
+        self.precheck_btn = self.button(actions,"运动前检查（张手）",self.check_before_motion,size=13,pady=9)
+        self.precheck_btn.pack(side="left",expand=True,fill="x",padx=(0,p(5)))
+        self.auto_btn = self.button(actions,"自动抓取",lambda:self.begin("auto"),True,size=16,pady=9)
+        self.auto_btn.pack(side="left",expand=True,fill="x")
         self.prep_note = self.label(card,"正在读取标定和参数",13,MUTED,True,wraplength=p(342))
         self.prep_note.pack(fill="x")
         safety = rounded_frame(card,"#fff1d9",p(13))
@@ -526,7 +532,7 @@ class Console:
         fresh=current is not None and 0 <= monotonic()-current.at <= FRESH
         locked=current is not None and current.locked
         can_run=idle and bool(self.data) and fresh and not locked
-        if not can_run:
+        if not can_run and not (self.checking and fresh and not locked and not self.closing):
             self.ready.set(False)
         self.arm_check.config(state="normal" if can_run else "disabled")
         enabled=can_run and self.ready.get() and valid_settings
@@ -556,6 +562,7 @@ class Console:
             auto_ok = enabled and bool(available(current))
         except ValueError:
             auto_ok = False
+        setbtn(self.precheck_btn,auto_ok and self.standby is not None and not self.failed)
         setbtn(self.auto_btn,auto_ok,True)
         issue=self.device_issue or self.warning or (current.issues[0] if current and current.issues else "") or (prompts[0] if prompts else "")
         self.route.config(text=self.route_note or
@@ -609,6 +616,7 @@ class Console:
             self.cleaning = self.io_pool.submit(self.standby.close)
 
     def cancel_precheck(self, *, clear=False):
+        self.checked_speeds = None
         if self.preparing is not None:
             self.prep_cancel.set()
             self.preparing.cancel()
@@ -634,6 +642,12 @@ class Console:
                         self.warning = ""
         if (not self.stream or self.stream.done() or self.closing or self.stopping
                 or self.job or not self.data):
+            return
+        if self.checked_speeds is not None:
+            if self._still_ready():
+                self.standby.poll(self.data[0], self.pool)
+                return
+            self._invalidate_check()
             return
         summary = "等待球位稳定"
         if self.standby:
@@ -686,8 +700,29 @@ class Console:
         self.prep_task = task
         self.preparing = self.pool.submit(task.prepare, scene, self.routes)
 
+    def _invalidate_check(self):
+        self.checked_speeds = None
+        self.ready.set(False)
+        self.state.config(text="现场或设置已变化，请重新检查。",fg=GOLD)
+        self.prep_note.config(text="运动前检查已失效",fg=GOLD)
+        self.controls()
+
+    def _still_ready(self):
+        if (not self.standby or not self.standby.status()[1] or not self.standby.hand.opened()
+                or not settings_valid(self) or self.checked_speeds != self.speeds()
+                or not isinstance(self.routes,Forecast) or self.scene is None):
+            return False
+        try:
+            return bool(available(self.scene)) and same_positions(self.routes.positions,self.scene)
+        except ValueError:
+            return False
+
+    def check_before_motion(self):
+        self.begin("precheck")
+
     def begin(self, key):
-        deadline = monotonic() + ROUND_SECONDS
+        checking = key=="precheck"
+        deadline = monotonic() + ROUND_SECONDS if key=="auto" else None
         clicked = perf_counter()
         if self.job or self.closing or self.stopping or not self.ready.get() or not self.data:
             return
@@ -702,9 +737,15 @@ class Console:
             if not (ready if key else arm_ok):
                 self.state.config(text=error or detail,fg=GOLD)
                 return
+        if key=="auto" and self.checked_speeds is not None and not self._still_ready():
+            self._invalidate_check()
+            return
+        if checking and (not self.standby or self.failed):
+            self.state.config(text="请先回位或重新读取。",fg=GOLD)
+            return
         home,vision,profiles=self.data
         selected=None
-        auto = key=="auto"
+        auto = checking or key=="auto"
         if key:
             try:
                 if load_offsets(self.directory) != self.offsets:
@@ -717,11 +758,17 @@ class Console:
             except (OSError, ValueError) as exc:
                 self.state.config(text=str(exc),fg=RED)
                 return
-        self.ready.set(False)
+        self.checking = checking
+        self.checked_speeds = None
+        if not checking:
+            self.ready.set(False)
         self.failed=False
         pending = None
         if auto and self.preparing is not None and not self.prep_cancel.is_set():
-            self.prep_task.deadline = deadline
+            if checking:
+                self.prep_task.first_only = True
+            else:
+                self.prep_task.deadline = deadline
             pending, self.preparing = self.preparing, None
             self.cancel = self.prep_cancel
         else:
@@ -730,21 +777,27 @@ class Console:
                 self.cancel_precheck()
         self.last_ui=monotonic()
         self.warning=self.link_note=""
-        self.route_note=("自动抓取    ·    按球位和剩余时间选序" if auto else
+        self.route_note=("运动前检查    ·    三指将张开，机械臂不动" if checking else
+                         "自动抓取    ·    按球位和剩余时间选序" if auto else
                          f"{BALLS[key]}   ·   第 {selected.cell} 格   ·   {horizontal(self.offsets[key].right(selected.cell))}"
                          f"   ·   抓取 Z {pick_z(profiles,key,self.offsets):.3f} mm     下降抓取  →  抬起  →  回位放球"
                          if key else "回到初始位置    ·    保持当前三指开合")
         self.state.config(text="正在检查路径和高度…",fg=BLUE)
         speeds = self.speeds()
-        self.active_log = RunLog(LOG_DIR, BALLS.get(key,""), selected.cell if selected else None,
+        self.active_log = None if checking else RunLog(LOG_DIR, BALLS.get(key,""), selected.cell if selected else None,
                                  speeds, clicked=clicked, on_error=self.log_error, automatic=auto)
-        if pending is not None and not pending.done():
+        if self.active_log is not None and pending is not None and not pending.done():
             self.active_log.step("等候后台路径预检完成")
         task_type = Automatic if auto else Task
         task=task_type(self.directory,home,vision.session,profiles,speeds,
                   self.cancel,self.report,lambda:self.scene,connection=self.connection,lock_view=self.lock_view,
                   offsets=self.offsets,log=self.active_log,standby=self.standby)
-        if auto:
+        if checking:
+            self.prep_note.config(text="正在检查首球路线和三指  ·  Esc 停止",fg=BLUE)
+            self.auto_deadline = None
+            self.check_speeds = speeds
+            self.job=self.pool.submit(task.check_before_motion,self.routes,pending)
+        elif auto:
             self.prep_note.config(text="本轮自动抓取中  ·  Esc 停止",fg=BLUE)
             task.deadline = self.auto_deadline = deadline
             self.job=self.pool.submit(task.automatic,self.routes,pending)
@@ -782,7 +835,8 @@ class Console:
                 reason = "界面或相机中断，已请求停止。"
                 self.events.put(("watch",reason))
                 cancel.set()
-                log.event("请求停止", reason)
+                if log is not None:
+                    log.event("请求停止", reason)
                 return
 
     def stop(self):
@@ -854,21 +908,38 @@ class Console:
         if self.job and self.job.done():
             try:
                 msg=self.job.result()
-                if self.recording:
+                if self.checking:
+                    if self.cancel.is_set() or self.closing or self.stopping:
+                        raise InterruptedError("运动前检查已停止。")
+                    self.routes = msg
+                    self.checked_speeds = self.check_speeds
+                    if not self._still_ready():
+                        raise ValueError("球位、设置或设备已变化，请重新检查。")
+                    msg = "运动前检查通过，三指已张开。"
+                elif self.recording:
                     msg=self.finish_record(msg)
                 self.state.config(text=msg,fg=GOLD if isinstance(msg, UnconfirmedReturn) else GREEN)
             except Exception as exc:
-                self.failed=True
-                self.state.config(text=f"已中止    {exc}",fg=RED)
+                if self.checking:
+                    self.checked_speeds = None
+                    self.ready.set(False)
+                    self.state.config(text=f"检查未通过    {exc}",fg=RED)
+                else:
+                    self.failed=True
+                    self.state.config(text=f"已中止    {exc}",fg=RED)
             self.fixed_positions=None
             self.link_note=self.route_note=""
             self.auto_deadline = None
             self.job=None
             self.active_log=None
             self.attempted=None
-            self.prep_note.config(text="等待球位稳定",fg=MUTED)
-            if self.standby and not self.closing and not self.stopping and not self.failed:
+            if self.checked_speeds is not None:
+                self.prep_note.config(text="首球路线已就绪  ·  可点击自动抓取",fg=GREEN)
+            else:
+                self.prep_note.config(text="等待球位稳定",fg=MUTED)
+            if not self.checking and self.standby and not self.closing and not self.stopping and not self.failed:
                 self.prepare_devices()
+            self.checking=False
             self.recording=False
             update=True
         if self.stream and self.stream.done() and self.job and not self.cancel.is_set():
