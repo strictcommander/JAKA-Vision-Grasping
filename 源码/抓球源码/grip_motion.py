@@ -26,7 +26,7 @@ CONTACT_WAIT = 1.5  # 末次收紧指令之后只累计有效反馈时间，提�
 # 这台 021S 在空手停稳并重建连接后，下面三个绝对指令对应实测 18°、7°、13°。
 # 张开目标和编码器读数不同。已经张得更开的手指无需反向收紧。
 OPEN_COMMAND = (18.5, 9., 12.)
-MIN_CLOSE_SPEED, MAX_CLOSE_SPEED = .5, 10.
+MIN_CLOSE_SPEED, MAX_CLOSE_SPEED = .5, 50.
 REQUIRED_CONTACTS = len(FINGERS)
 RELEASED_FINGERS = 2
 # 只改变收紧时的 0x66 驱动力矩指令，不改原标定、逐指停发电流或硬件保护。
@@ -651,7 +651,7 @@ class _Motion:
                    for i, angle in enumerate(checked["angles_deg"]))
 
     def _grip(self, initial):
-        # 三指依次发令，另给反馈和调度留出时间。10°/s 时每 50 ms 推进半度。
+        # 三指依次发令，另给反馈和调度留出时间。50°/s 时同一指每半度至少间隔 10 ms。
         self.hand.send_gap = min(Hand.send_gap, self.interval / (len(FINGERS) + 2))
         # 下降后逐指取起点。只有仍在空手零位误差带内才用标定的绝对张开指令。
         # 保留原空手基准用于区分被动偏转，张开阶段的发令也不能计入本次收紧。

@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 # 仅用于运动学预检和运行监控的采样间隔，不作为机械臂的停止点。
 STEP_MM, STEP_DEG = 10., 2.
 MIN_SPEED, HORIZONTAL, VERTICAL = 2., 1000., 10.
-MAX_VERTICAL = 30.
+MAX_VERTICAL = 100.
 # 末端姿态转速的软件上限取 SDK MoveL 默认值 180°/s，不以单个关节最高转速代替。
 MIN_WRIST, MAX_WRIST, DEFAULT_WRIST = 1., 180., 5.
 LINEAR_ACCELERATION = 40.  # mm/s²，独立于平移速度上限。
