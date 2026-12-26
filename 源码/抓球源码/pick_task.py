@@ -395,11 +395,12 @@ def plan_route(arm, session, home, profiles, name, target, scene=None, *,
     ref = session.result["reference_pose"][5]
     grasp_xy = pick_xy(session, target, name, offsets)
     distance = dist(origin[:2],grasp_xy)
-    legs = (speed, return_speed if return_speed is not None else speed)
-    # 原路返回采用同一个抓取姿态，按两程各自的速度计算转腕额外耗时。
+    # 去程按空间直线长度估算，回程另受升降分量限制。两程分别计算同步转腕的耗时。
+    back = return_speed if return_speed is not None else speed
     dz = preferred-origin[2]
-    times = [(max(distance/leg.linear, abs(dz)/(leg.up if change >= 0 else leg.down)), leg.wrist)
-             for leg, change in zip(legs, (dz,-dz))]
+    length = dist(origin[:3], (*grasp_xy, preferred))
+    times = ((length / speed.linear, speed.wrist),
+             (max(distance / back.linear, abs(dz) / (back.up if dz <= 0 else back.down)), back.wrist))
     def cost(delta):
         diff = abs((origin[5]+delta-ref+180)%360-180)
         return (sum(max(0.,abs(delta)/wrist-seconds) for seconds,wrist in times),diff)
@@ -502,12 +503,12 @@ class Task:
         self.log.finish(status, str(result))
         return result
 
-    def _move(self, arm, pose, name):
+    def _move(self, arm, pose, name, *, outbound=False):
         # 不额外查询控制器。记录这次下发的目标和从调用到返回的时间。
         self._step(name, "目标 XYZ (mm)  %.3f / %.3f / %.3f    姿态 (°)  %.2f / %.2f / %.2f" % tuple(pose))
         if self.log is not None:
             arm.timing = self.log.motion
-        arm.move(pose)
+        arm.move(pose, outbound=outbound)
 
     def check(self):
         if self.stop.is_set():
@@ -629,7 +630,7 @@ class Task:
         for pose in plan.outbound():
             self.check()
             self.report(f"{tag}   已锁定球位，移动中同步调整高度和扶正手腕，前往{BALLS[name]}上方")
-            self._move(arm, pose, "去程移动")
+            self._move(arm, pose, "去程移动", outbound=True)
             self._step("去程复核" if pose != plan.hover else "下降前复核")
         arm.wait_hand()
         self.check()

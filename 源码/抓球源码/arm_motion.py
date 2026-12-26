@@ -849,7 +849,7 @@ class Arm:
             raise ValueError("请指定末端和转腕速度。")
         self._speed = speed
 
-    def _execute(self, parts, timing=None):
+    def _execute(self, parts, timing=None, *, outbound=False):
         target = parts[-1]
         _check_joints(target.joints, "运动目标", reserve=True)
         if timing and self._hand_pending.is_set():
@@ -898,7 +898,9 @@ class Arm:
             dz = target.pose[2]-start.pose[2]
             speed, wrist = self._speed.linear, self._speed.wrist
             linear_accel, wrist_accel = self._speed.linear_accel, self._speed.wrist_accel
-            if dz:
+            # 前往球上方的整段去程使用末端和转腕参数，暂停恢复后仍沿用该阶段。
+            # 到达悬停点后才切换到抓取下降参数。抬起、回程和单独回位保持原规则。
+            if dz and not outbound:
                 vertical = self._speed.up if dz > 0 else self._speed.down
                 vertical_accel = self._speed.up_accel if dz > 0 else self._speed.down_accel
                 # 按预检段判定纯升降，避免微小实测横向波动改变速度或加速度来源。
@@ -997,7 +999,7 @@ class Arm:
             original.check(stopped)
             self._at = stopped
 
-    def move(self, pose):
+    def move(self, pose, *, outbound=False):
         callback = self.timing
         self.timing_error = None
         timing = _MoveTiming() if callback is not None else None
@@ -1009,7 +1011,7 @@ class Arm:
             self._executing = True
             self._planned_start = None
             _, parts = self._plan.popleft()
-            self._execute(parts,timing)
+            self._execute(parts, timing, outbound=outbound)
             if timing and self._hand_pending.is_set():
                 timing.step(timing.PAUSE, "到达后等待手指恢复")
                 self.wait_hand()
