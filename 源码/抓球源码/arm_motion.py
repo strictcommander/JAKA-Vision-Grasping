@@ -39,6 +39,8 @@ MIN_VERTICAL_ACCEL, MAX_VERTICAL_ACCEL = MIN_LINEAR_ACCEL, MAX_LINEAR_ACCEL
 POS_TOL, ROT_TOL, JOINT_TOL = .5, .25, .75
 # 实测反馈允许小幅抖动，与逆解精度和机械限位余量分开。
 FEEDBACK_MM, FEEDBACK_DEG, FEEDBACK_JOINT = 1., .5, 1.
+# 仅用于连续高处横移的在途姿态。停稳、升降和预检的角度余量仍用 FEEDBACK_DEG。
+TRANSFER_ORIENTATION_DEG = 2.
 # 出现波动后须及时收到下一帧，停稳及到位的要求不变。
 TRANSIENT_SECONDS = .05
 MAX_PICK_TILT = 15.
@@ -117,6 +119,8 @@ class _Transfer:
     queue_note: str = ""
     sync_count: int = 0
     peak_along: float = 0.
+    orientation_count: int = 0
+    peak_deg: float = 0.
 
 
 @dataclass
@@ -155,7 +159,7 @@ class _PickGuard:
                     drift = max(drift, dist(expected, pose[:3]))
             self.geometry.check_feedback(self.previous, pose, max(self.previous_mm, drift),
                                          vertical=self.vertical, lifting=self.arrival_floor is not None,
-                                         crossing=crossing)
+                                         crossing=crossing, continuous=paired)
         self.previous, self.previous_mm = pose, drift
 
     def check(self, pose, *, target=False):
@@ -373,8 +377,15 @@ class _PathCheck:
         expected = self.rotation @ cv2.Rodrigues(self.rv*fraction)[0]
         actual = _rotation(pose[3:])
         residual = cv2.Rodrigues(expected.T @ actual)[0]
-        if degrees(float((residual*residual).sum())**.5) > FEEDBACK_DEG:
-            raise RuntimeError("手腕偏离预检姿态。")
+        angle = degrees(float((residual*residual).sum())**.5)
+        # 只对已逐帧检查手部扫掠范围的连续横移使用在途容差，不改变进度和关节判据。
+        continuous = self.transfer is not None and moving
+        limit = TRANSFER_ORIENTATION_DEG if continuous else FEEDBACK_DEG
+        if angle > limit + 1e-9:
+            raise RuntimeError(f"手腕偏离预检姿态 {angle:.3f}°，上限 {limit:g}°。")
+        if continuous and angle > FEEDBACK_DEG:
+            self.transfer.orientation_count += 1
+            self.transfer.peak_deg = max(self.transfer.peak_deg, angle)
         return at, distance, transient
 
     def _envelope_error(self, i, joints):
@@ -1534,6 +1545,10 @@ class Arm(_Kinematics):
                 if transfer.sync_count:
                     self.pick_warning += (f"转腕同步复核 {transfer.sync_count} 帧，"
                                           f"最大沿程差 {transfer.peak_along:.3f} mm。")
+                if transfer.orientation_count:
+                    self.pick_warning += (f"连续横移姿态复核 {transfer.orientation_count} 帧，"
+                                          f"最大偏差 {transfer.peak_deg:.3f}°，"
+                                          f"上限 {TRANSFER_ORIENTATION_DEG:g}°。")
             if timing:
                 try:
                     timing.finish(callback, error, self.pick_warning)

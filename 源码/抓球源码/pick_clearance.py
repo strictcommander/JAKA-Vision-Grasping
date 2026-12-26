@@ -184,11 +184,11 @@ class GraspSpace:
                 best = min(best, hypot(x,y)-HAND_RADIUS-extent-radius)
         return best-margin
 
-    def check_feedback(self, a, b, drift, *, vertical, lifting, crossing=False):
-        """超出规划预留带后，按相邻实测姿态核对与各球的净空，包含回到带内的一段。"""
+    def check_feedback(self, a, b, drift, *, vertical, lifting, crossing=False, continuous=False):
+        """连续横移逐帧核对手部净空，其他动作在越出预留范围时复核。"""
         # 原有升降与横移的偏差界线只决定何时启用实测几何复核，不能据此停车。
-        # 两个实测点分属不同直线时，还需核对穿过转腕区域的整条弦。
-        if not crossing and drift <= (FEEDBACK_MM + POS_TOL if vertical else TRAVEL_RESERVE):
+        # 转腕会改变指尖位置，即使工具点没有侧偏也要按两次实测角度核对整段扫掠。
+        if not (continuous or crossing) and drift <= (FEEDBACK_MM + POS_TOL if vertical else TRAVEL_RESERVE):
             return
         if not vertical:
             if not self._travel_sweep(a, b, reserve=0.):
