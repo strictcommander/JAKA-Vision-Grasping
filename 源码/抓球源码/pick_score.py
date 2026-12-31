@@ -48,7 +48,7 @@ def drop_distance(session, home):
     return min(nearest(a,b) for a,b in zip(ring,ring[1:]))
 
 
-def segment_seconds(a, b, speed, *, outbound=False, rate=1.):
+def segment_seconds(a, b, speed, *, outbound=False, rate=1., travel_ratio=None):
     """同一路段的平移、升降和转腕同步起停，按三角或梯形速度曲线估时。"""
     if not 0. < rate <= 1.:
         raise ValueError("控制器速度倍率无效。")
@@ -56,6 +56,9 @@ def segment_seconds(a, b, speed, *, outbound=False, rate=1.):
     dz = b[2]-a[2]
     velocity = [deg/speed.wrist]
     accel = [deg/speed.wrist_accel]
+    if travel_ratio is not None:
+        velocity.append(mm/(speed.wrist*travel_ratio))
+        accel.append(mm/(speed.wrist_accel*travel_ratio))
     if not dz or outbound or a[:2] != b[:2] or a[3:] != b[3:]:
         velocity.append(mm/speed.linear)
         accel.append(mm/speed.linear_accel)
@@ -76,7 +79,8 @@ def estimate(plan, profile, speed, back, grip_speed, *, rate=1.):
     elapsed = HAND_AND_CHECK
     start = plan.home
     for end in plan.outbound():
-        elapsed += segment_seconds(start,end,speed,rate=rate,outbound=start[:2]!=end[:2] or start[3:]!=end[3:])
+        elapsed += segment_seconds(start,end,speed,rate=rate,travel_ratio=plan.travel_ratio,
+                                   outbound=start[:2]!=end[:2] or start[3:]!=end[3:])
         start = end
     elapsed += segment_seconds(start,plan.pick,speed,rate=rate)
     travel = max(b-a for a,b in zip(profile.start_deg,profile.target_deg))
@@ -86,7 +90,7 @@ def estimate(plan, profile, speed, back, grip_speed, *, rate=1.):
     lifted = elapsed + segment_seconds(plan.pick,route[0],back,rate=rate)
     elapsed = lifted
     for a,b in zip(route,route[1:]):
-        elapsed += segment_seconds(a,b,back,rate=rate)
+        elapsed += segment_seconds(a,b,back,rate=rate,travel_ratio=plan.travel_ratio)
     return Timing(lifted,elapsed+RELEASE)
 
 

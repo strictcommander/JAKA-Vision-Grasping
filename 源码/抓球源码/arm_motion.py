@@ -140,6 +140,7 @@ class _PickGuard:
     previous: tuple | None = None
     previous_mm: float = 0.
     transfer: _Transfer | None = None
+    travel_ratio: float | None = None
 
     def observe(self, pose, original, remaining):
         # 先记当前实测帧。即使本帧另有高度、姿态或关节异常，日志也包含峰值。
@@ -375,7 +376,9 @@ class _PathCheck:
                     self.transfer.sync_count += 1
                     self.transfer.peak_along = max(self.transfer.peak_along, along)
             elif combined > max(FEEDBACK_MM, distance) + 1e-9:
-                raise RuntimeError("机械臂平移与转腕进度不一致。")
+                along = abs(sum((x-y)*d for x,y,d in zip(pose,xyz,self.direction))/self.length) if self.length else 0.
+                raise RuntimeError(f"机械臂平移与转腕进度不一致。沿程差 {along:.3f} mm，"
+                                   f"路径偏离 {distance:.3f} mm，合计偏差 {combined:.3f} mm。")
         expected = self.rotation @ cv2.Rodrigues(self.rv*fraction)[0]
         actual = _rotation(pose[3:])
         residual = cv2.Rodrigues(expected.T @ actual)[0]
@@ -1229,7 +1232,8 @@ class Arm(_Kinematics):
         self._speed = speed
 
     def guard_pick_segment(self, *, floor_mm=None, vertical=False, arrival_floor=None,
-                           tip_floor=None, center_offset=None, hand_radius=None, geometry=None):
+                           tip_floor=None, center_offset=None, hand_radius=None, geometry=None,
+                           travel_ratio=None):
         """只约束下一次 move，包含该段的暂停、恢复和到位复核。"""
         if type(vertical) is not bool:
             raise ValueError("抓球升降标志必须为布尔值。")
@@ -1250,8 +1254,10 @@ class Arm(_Kinematics):
             if (isinstance(hand_radius, bool) or not isinstance(hand_radius, Real)
                     or not isfinite(hand_radius) or hand_radius <= 0):
                 raise ValueError("手部半径必须为有效正数。")
+        if travel_ratio is not None and not (isfinite(travel_ratio) and travel_ratio > 0.):
+            raise ValueError("分段横移的位移与转角比无效。")
         self._next_pick = _PickGuard(floor_mm, vertical, arrival_floor, tip_floor, center_offset, hand_radius,
-                                     geometry)
+                                     geometry, travel_ratio=travel_ratio)
 
     def _confirm_pick_arrival(self, point):
         if self._pick:
@@ -1301,6 +1307,10 @@ class Arm(_Kinematics):
             speed, wrist = min(speed, VERTICAL), min(wrist, DEFAULT_WRIST)
             linear_accel = min(linear_accel, LINEAR_ACCELERATION)
             wrist_accel = min(wrist_accel, WRIST_ACCELERATION)
+        if self._pick and self._pick.travel_ratio is not None:
+            # 转腕与横移拆开后，横移仍受原同时运动时的速度和加速度上限约束。
+            speed = min(speed, wrist*self._pick.travel_ratio)
+            linear_accel = min(linear_accel, wrist_accel*self._pick.travel_ratio)
         if mm > POS_TOL and angle > ROT_TOL:
             # 同步转腕时按整段的位移与转角比限幅。纯转腕直接使用姿态参数。
             speed = min(speed, wrist*mm/angle)

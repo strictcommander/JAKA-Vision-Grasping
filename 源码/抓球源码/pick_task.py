@@ -260,6 +260,7 @@ class Plan:
     back: tuple = ()
     shift_mm: float = 0.
     geometry: GraspSpace | None = field(default=None, compare=False, repr=False)
+    travel_ratio: float | None = None
 
     def outbound(self):
         return (*self.via, self.hover)
@@ -378,6 +379,24 @@ def _reverse_paths(plan,space):
         if space.travel_clear((start,*via,end)) and space.travel_clear((end,*reversed(via),start)):
             outbound = (*plan.via,*via)
             yield replace(plan,via=outbound,back=(end,*reversed(outbound),plan.home))
+
+
+def _separate_turn(plan, space):
+    """大角度转腕时，在初始位上方调到横移高度，原地转完停稳再平移。"""
+    start = plan.via[-1] if plan.via else plan.home
+    end = plan.hover
+    mm, angle = _error(start,end)
+    if (not mm or start[:2] == end[:2] or angle >= HALF_TURN_DEG
+            or angle/FEEDBACK_DEG <= mm/FEEDBACK_MM):
+        return
+    level = elevated(start,end[2])
+    turned = (*level[:3],*end[3:])
+    via = (level,turned) if level != start else (turned,)
+    points = (start,*via,end)
+    if space.travel_clear(points) and space.travel_clear(points[::-1]):
+        outbound = (*plan.via,*via)
+        yield replace(plan,via=outbound,back=(end,*reversed(outbound),plan.home),
+                      travel_ratio=mm/angle)
 
 
 def _turning_paths(plan, space):
@@ -614,23 +633,28 @@ def _center_steps(arm,session,profiles,name,target,grasp_xy,preview,space,
             return
         # 各方向只检查该倾角所需的净空高度。俯仰和绕腕独立选择，接近桌面时减小倾角。
         ends = space.pick_angles()
-        # 低位大倾角出发时先比较不同转腕角。常规起点优先保持同一转腕角并逐步增加倾角。
-        if pick_tilt_deg(origin[3:]) > MAX_PICK_TILT:
-            # 若正抓不可达，先把同一转腕方向下可达的抓取点与所有悬停角配对。
-            # 否则还没试到较大的悬停角，其他方向的低位筛查就可能耗尽查询次数。
-            angles = (10,8,12,15,5,9,11,13,14,7,6,4,3,2,1)
-            order = ((item,a) for item in options for a in angles)
-        else:
-            order = ((item,a) for item in options for a in range(1,int(MAX_PICK_TILT)+1))
-        for (rank,unit),angle in order:
-            gap,yaw = -rank[0],unit[2]
+        # 初始位的偏航改变时，不能把同一批可达抓取姿态整体转走。
+        # 若正抓全部不可达，按标定姿态在台面坐标系补查八个固定方向。
+        directions = (270,0,90,180,315,225,45,135)
+        choices = [(unit[2],-rank[0]) for rank,unit in options]
+        if ends and not any(can_reach(pose(unit).pick) for _,unit in options):
+            fixed = []
+            for delta in range(0,360,45):
+                yaw = (ref+delta+180)%360-180
+                gap = space.clearance(_rotation((180.,0.,yaw)))
+                if gap > 0.:
+                    fixed.append((yaw,gap))
+            choices = list(dict.fromkeys(fixed+choices))
+        # 从小到大检查悬停角，能提前通过时不再直接试到倾角上限。
+        for (yaw,gap),angle in ((item,a) for item in choices for a in range(1,int(MAX_PICK_TILT)+1)):
+            unit = (180.,0.,yaw)
             upright = pose(unit)
             yield None
             vertical = can_reach(upright.pick)
             if not vertical and not ends:
                 continue
             rise = space.approach_rise(sin(radians(angle)))
-            for direction in (270,0,90,180,315,225,45,135):
+            for direction in directions:
                 yield None
                 high = pose(inclined_rpy(yaw,angle,direction))
                 z = max(high.hover[2],high.pick[2]+rise)
@@ -651,6 +675,7 @@ def _center_steps(arm,session,profiles,name,target,grasp_xy,preview,space,
                     if not can_reach(hover):
                         break
                     candidate = Plan(hover,pick,origin,preview.via)
+                    yield from _separate_turn(candidate,space)
                     yield candidate
                     yield from _reverse_paths(candidate,space)
                     yield from _turning_paths(candidate,space)
@@ -769,6 +794,8 @@ class Task:
 
     def _guard_segment(self, arm, name, plan, **limits):
         table = tip_limit(name,self.offsets)
+        if plan.travel_ratio is not None and limits.get("floor_mm") is not None:
+            limits.update(travel_ratio=plan.travel_ratio)
         if table is not None:
             limits.update(tip_floor=table, center_offset=self.session.result["tcp_to_center_tool_mm"],
                           hand_radius=HAND_RADIUS)
@@ -916,7 +943,9 @@ class Task:
             else:
                 self._guard_segment(arm,name,plan,floor_mm=floor)
                 self.report(f"{tag}   前往{BALLS[name]}上方，{note}")
-            self._move(arm, pose, "原地升高" if lifting else "去程移动", outbound=not lifting)
+            previous = plan.home if i == 0 else plan.via[i-1]
+            level = (pose[:2] == previous[:2] and pose[3:] == previous[3:])
+            self._move(arm, pose, "原地升高" if lifting else "去程移动", outbound=not level)
             self._step("去程复核" if pose != plan.hover else "下降前复核")
         arm.wait_hand()
         self.check()
