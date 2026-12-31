@@ -2,7 +2,7 @@
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 import json
-from math import cos, dist, isfinite, radians, sin, sqrt
+from math import cos, dist, isfinite, radians, sin
 from pathlib import Path
 import re
 from time import monotonic
@@ -43,10 +43,14 @@ def center_allowance_mm(plan, feedback):
     radius = CENTER_TOLERANCE_MM - feedback
     up = getattr(plan,"height_adjust_mm",0.)
     shift = getattr(plan,"shift_mm",0.)
-    if not 0. <= up <= radius <= CENTER_TOLERANCE_MM or not 0. <= shift <= radius:
+    if not (0. <= up <= CENTER_TOLERANCE_MM and 0. <= shift <= radius <= CENTER_TOLERANCE_MM):
         raise Blocked("抓取中心偏差已超出允许范围。")
-    remaining = sqrt((radius-up)*(radius+up)) - shift
-    if remaining < -1.e-9:
+    if up:
+        if plan.geometry is None or feedback < FEEDBACK_MM + plan.geometry.center_swing - 1.e-9:
+            raise Blocked("无法核实上调后的三指中心偏差。")
+        radius = plan.geometry.drift_allowance(radius,up,pick_tilt_deg(plan.pick[3:]))
+    remaining = radius - shift
+    if not remaining >= -1.e-9:
         raise Blocked("抓取中心偏差已超出允许范围。")
     return max(0.,remaining)
 
@@ -482,6 +486,8 @@ class _SearchComplete(Exception):
 
 class _RouteChecks:
     """限制每个目标的筛选量。整条路线的六轴检查不降采样、不截断。"""
+    MAX_PROBES = 192 + 32*12
+
     def __init__(self, arm):
         self.arm = arm
         self.known = {}
@@ -490,7 +496,8 @@ class _RouteChecks:
 
     def can_reach(self, point):
         if point not in self.known:
-            if self.remaining == 0:
+            # 中心和微调共享原有总量，避免在新高度上重复耗尽整套筛查。
+            if self.remaining == 0 or len(self.known) >= self.MAX_PROBES:
                 raise _SearchComplete
             self.remaining -= 1
             self.known[point] = self.arm.can_reach(point)
@@ -522,8 +529,7 @@ def _route_steps(arm, session, home, profiles, name, target, scene=None, *,
     check_start(preview,space)
     checks = _RouteChecks(arm)
     def search(xy, candidate, area, shift, *, end_tilt=None):
-        if end_tilt is None:
-            checks.remaining = 192 if not shift else 12
+        checks.remaining = checks.MAX_PROBES if end_tilt is not None else (12 if shift else 192)
         try:
             yield from _center_steps(checks,session,profiles,name,target,xy,candidate,area,
                                      speed,return_speed,shift,end_tilt=end_tilt)
@@ -540,7 +546,7 @@ def _route_steps(arm, session, home, profiles, name, target, scene=None, *,
     budget = CENTER_TOLERANCE_MM - center_feedback_mm(session)
     # 只上调手的中心。按新高度重算整条路径和起点净空，不叠加水平微调。
     for end,up in space.tilt_adjustments(budget):
-        if checks.paths >= 6 or not checks.remaining:
+        if checks.paths >= 6 or len(checks.known) >= checks.MAX_PROBES:
             break
         yield None
         try:
@@ -560,7 +566,7 @@ def _route_steps(arm, session, home, profiles, name, target, scene=None, *,
         for step in range(1,int(radius)+2):
             distance = min(float(step),radius)
             for direction in range(0,360,45):
-                if checks.paths >= 6:
+                if checks.paths >= 6 or len(checks.known) >= checks.MAX_PROBES:
                     raise failure
                 yield None
                 angle = radians(direction)
@@ -660,16 +666,28 @@ def _center_steps(arm,session,profiles,name,target,grasp_xy,preview,space,
                 yield from _turning_paths(candidate,space)
                 yield _early_turn(candidate)
 
-    def incline(options):
-        if space.table is None:
-            return
-        # 各方向只检查该倾角所需的净空高度。俯仰和绕腕独立选择，接近桌面时减小倾角。
-        ends = space.pick_angles() if end_tilt is None else (end_tilt,)
-        # 初始位的偏航改变时，不能把同一批可达抓取姿态整体转走。
-        # 若正抓全部不可达，按标定姿态在台面坐标系补查八个固定方向。
+    def headings_for_pick(options, ends):
+        # 上调后先筛低位。每个绕腕方向独立检查一圈倾斜方位，再从可达点向上搜索。
         directions = (270,0,90,180,315,225,45,135)
+        if end_tilt is not None:
+            # 细查 30° 绕腕、15° 倾斜方向的组合，保留原有 45° 网格中的其余方向。
+            for delta in sorted(set(range(0,360,30)) | set(range(0,360,45))):
+                yaw = (ref+delta+180)%360-180
+                gap = space.clearance(_rotation((180.,0.,yaw)))
+                if gap <= 0.:
+                    continue
+                reachable = []
+                for direction in (range(0,360,15) if delta%30 == 0 else directions):
+                    yield None
+                    last = inclined_rpy(yaw,end_tilt,direction)
+                    if space.clearance(_rotation(last)) > 0. and can_reach(pose(last).pick):
+                        reachable.append(direction)
+                if reachable:
+                    yield yaw,gap,reachable
+            return
         choices = [(unit[2],-rank[0]) for rank,unit in options]
-        if ends and (end_tilt is not None or not any(can_reach(pose(unit).pick) for _,unit in options)):
+        # 正抓全部不可达时，按标定姿态补查台面坐标系下的固定方向。
+        if ends and not any(can_reach(pose(unit).pick) for _,unit in options):
             fixed = []
             for delta in range(0,360,45):
                 yaw = (ref+delta+180)%360-180
@@ -677,45 +695,54 @@ def _center_steps(arm,session,profiles,name,target,grasp_xy,preview,space,
                 if gap > 0.:
                     fixed.append((yaw,gap))
             choices = list(dict.fromkeys(fixed+choices))
-        # 从小到大检查悬停角，能提前通过时不再直接试到倾角上限。
-        for (yaw,gap),angle in ((item,a) for item in choices for a in range(1,int(MAX_PICK_TILT)+1)):
-            unit = (180.,0.,yaw)
-            upright = pose(unit)
+        for yaw,gap in choices:
+            yield yaw,gap,directions
+
+    def incline(options):
+        if space.table is None:
+            return
+        ends = space.pick_angles() if end_tilt is None else (end_tilt,)
+        for item in headings_for_pick(options,ends):
             yield None
-            vertical = end_tilt is None and can_reach(upright.pick)
-            angles = tuple(end for end in ends if end < angle)
-            if vertical:
-                angles = (*angles,0.) if space.big else (0.,*angles)
-            elif end_tilt is None and space.allowed_tilt(angle):
-                # 同方向也查全程保持该倾角的路线，避免变角搜索用完点位预算。
-                angles = (*angles,angle)
-            if not angles:
+            if item is None:
                 continue
-            rise = space.approach_rise(sin(radians(angle)))
-            for direction in directions:
-                yield None
-                high = pose(inclined_rpy(yaw,angle,direction))
-                z = max(high.hover[2],high.pick[2]+rise)
-                hover = elevated(high.hover,z)
-                if not space.travel_clear((hover,hover)):
+            yaw,gap,headings = item
+            upright = pose((180.,0.,yaw))
+            vertical = end_tilt is None and can_reach(upright.pick)
+            for angle in range(1,int(MAX_PICK_TILT)+1):
+                angles = tuple(end for end in ends if end < angle)
+                if vertical:
+                    angles = (*angles,0.) if space.big else (0.,*angles)
+                elif end_tilt is None and space.allowed_tilt(angle):
+                    # 同方向也查全程保持该倾角的路线，避免变角搜索用完点位预算。
+                    angles = (*angles,angle)
+                if not angles:
                     continue
-                for end in angles:
-                    # 恒定姿态沿竖直线升降，最低点的手指净空覆盖整段。
-                    if end < angle and not space.straightening_clear(gap,angle,z-high.pick[2],end):
+                rise = space.approach_rise(sin(radians(angle)))
+                for direction in headings:
+                    yield None
+                    high = pose(inclined_rpy(yaw,angle,direction))
+                    z = max(high.hover[2],high.pick[2]+rise)
+                    hover = elevated(high.hover,z)
+                    if not space.travel_clear((hover,hover)):
                         continue
-                    last = inclined_rpy(yaw,end,direction)
-                    if end and space.clearance(_rotation(last)) <= 0:
-                        continue
-                    pick = pose(last).pick if end else upright.pick
-                    if pick[2] <= 0 or not can_reach(pick):
-                        continue
-                    if not can_reach(hover):
-                        break
-                    candidate = Plan(hover,pick,origin,preview.via)
-                    yield from _separate_turn(candidate,space)
-                    yield candidate
-                    yield from _reverse_paths(candidate,space)
-                    yield from _turning_paths(candidate,space)
+                    for end in angles:
+                        # 恒定姿态沿竖直线升降，最低点的手指净空覆盖整段。
+                        if end < angle and not space.straightening_clear(gap,angle,z-high.pick[2],end):
+                            continue
+                        last = inclined_rpy(yaw,end,direction)
+                        if end and space.clearance(_rotation(last)) <= 0:
+                            continue
+                        pick = pose(last).pick if end else upright.pick
+                        if pick[2] <= 0 or not can_reach(pick):
+                            continue
+                        if not can_reach(hover):
+                            break
+                        candidate = Plan(hover,pick,origin,preview.via)
+                        yield from _separate_turn(candidate,space)
+                        yield candidate
+                        yield from _reverse_paths(candidate,space)
+                        yield from _turning_paths(candidate,space)
 
     def candidates():
         nonlocal clear

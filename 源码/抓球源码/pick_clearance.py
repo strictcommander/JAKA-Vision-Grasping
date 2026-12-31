@@ -170,7 +170,9 @@ class GraspSpace:
         if self.big and self.limit is not None and z <= self.limit:
             raise Blocked(f"{BALLS[name]}最低指尖离桌须留出 {BIG_BALL_GAP:g} mm，请核对高度。")
         self.gap = z-self.table if self.table is not None else 0.
-        self.angle_error = 2.*sin(radians(FEEDBACK_DEG)/2)*(float(np.linalg.norm(self.offset))+HAND_RADIUS)
+        self.center_swing = 2.*sin(radians(FEEDBACK_DEG)/2)*float(np.linalg.norm(self.offset))
+        self.tip_swing = 2.*sin(radians(FEEDBACK_DEG)/2)*HAND_RADIUS
+        self.angle_error = self.center_swing + self.tip_swing
         self.margin = MAX_DRIFT_MM + TRAVEL_RESERVE + self.angle_error + max(t["max_mm"], t["check_mm"])
         self.neighbors = []
         self.obstacles = [(np.asarray(target.arm_xy)+reference, DIAMETER[name], True)]
@@ -219,15 +221,43 @@ class GraspSpace:
             return whole[::-1]
         return (*reversed(whole), (top+last)/2.)
 
+    def vertical_swing(self, angle):
+        """转动误差对三指中心高度的影响上界，覆盖所有偏航和倾斜方向。"""
+        # 中心向量水平投影至多为工具内水平长度加轴向分量的水平投影。
+        # 竖直单位向量转过 e 后，水平变化为 sin(e)，竖直变化为 1-cos(e)。
+        x,y,z = self.offset
+        horizontal = hypot(x,y) + abs(z)*sin(radians(angle))
+        e = radians(FEEDBACK_DEG)
+        return min(self.center_swing,horizontal*sin(e)+float(np.linalg.norm(self.offset))*(1.-cos(e)))
+
+    def drift_allowance(self, budget, up, angle):
+        """上调后仍满足三维中心误差上限的水平余量，包含到位和转动误差。"""
+        # 偏移 (d,0,up) 与转动误差合成后的长度平方不超过
+        # (d+center_swing)^2 + up^2 + 2*up*vertical_swing。
+        # budget 已扣除整个转动弦长，这里展开平方后只扣一次。
+        rest = (budget+self.center_swing)**2 - up*(up+2.*self.vertical_swing(angle))
+        return sqrt(rest)-self.center_swing if rest >= 0. else -float("inf")
+
     def tilt_adjustments(self, budget):
-        """低位乒乓球没有倾角余量时，按手指下探量计算三指中心所需的上调量。"""
+        """按指尖净空和中心偏差的共同可行区间选取抓取角，不只取区间中点。"""
         if self.big or self.table is None or self.tilt_room() > 0.:
             return
         room = self.tilt_room()
-        for angle in sorted(self._angles_for_room(room + budget - POS_TOL)):
-            up = HAND_RADIUS*sin(radians(angle)) - room + POS_TOL
-            if 0. < up <= budget:
-                yield angle, up
+        regular = sorted(self._angles_for_room(room + budget - POS_TOL))
+        # 能按原高度余量取整度时，优先沿用它。再查可行区间上沿的十分度网格。
+        if regular and regular[0] == 1.:
+            angle = regular.pop(0)
+            yield angle, HAND_RADIUS*sin(radians(angle)) - room + POS_TOL
+        for tenth in range(int(MAX_PICK_TILT*10)-1,0,-1):
+            angle = tenth/10.
+            dip = HAND_RADIUS*sin(radians(angle))
+            up = (self.table-self.z + FEEDBACK_MM + POS_TOL
+                  + self.tip_swing + self.vertical_swing(angle) + dip)
+            if up > dip-room and self.drift_allowance(budget,up,angle) > 0.:
+                yield angle,float(up)
+                break
+        for angle in regular:
+            yield angle, HAND_RADIUS*sin(radians(angle)) - room + POS_TOL
 
     def allowed_tilt(self, angle):
         # 使用当前候选的三指中心高度，桌面基准和球心始终不变。
