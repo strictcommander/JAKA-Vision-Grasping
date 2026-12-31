@@ -45,7 +45,7 @@ FEEDBACK_MM, FEEDBACK_DEG, FEEDBACK_JOINT = 1., .5, 1.
 TRANSFER_ORIENTATION_DEG = 2.
 # 出现波动后须及时收到下一帧，停稳及到位的要求不变。
 TRANSIENT_SECONDS = .05
-MAX_PICK_TILT = 15.
+MAX_PICK_TILT = 20.
 SETTLE_SECONDS = .6
 MAX_JOINT_STEP = 10.
 # 实验设备在 Cobo π 中的关节限位，正负限位对称。换设备时须核对。
