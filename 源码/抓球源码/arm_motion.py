@@ -26,6 +26,8 @@ if TYPE_CHECKING:
 
 # 仅用于运动学预检和运行监控的采样间隔，不作为机械臂的停止点。
 STEP_MM, STEP_DEG = 10., 2.
+# 净空扫掠与逆解插值须对半圈边界作出同一判断。
+HALF_TURN_DEG = 180. - degrees(1.e-8)
 MIN_SPEED, HORIZONTAL, VERTICAL = 2., 1000., 10.
 MAX_VERTICAL = 100.
 # 末端姿态转速的软件上限取 SDK MoveL 默认值 180°/s，不以单个关节最高转速代替。
@@ -213,7 +215,7 @@ def _segment_distance(start, end, actual):
 def _segments(start, end, *, minimum=1):
     """平移直线等分，姿态按相对旋转的轴角插值，避免 ±180° 附近绕长路。"""
     mm, deg = _error(start, end)
-    if deg >= 180. - 1e-8:
+    if deg >= HALF_TURN_DEG:
         raise Unreachable("两姿态间恰好相差 180°，不能唯一确定旋转方向。")
     n = max(minimum, ceil(mm/STEP_MM), ceil(deg/STEP_DEG))
     first = _rotation(start[3:])
@@ -782,14 +784,19 @@ class _Kinematics:
         """快速筛查终点，不能代替整条路径预检。"""
         self._check()
         target = _six(pose)
-        try:
-            joints = self._driver.inverse(self._at.joints, target)
-            _check_joints(joints, "路径逆解", planned=True)
-        except Unreachable:
+        # 点位尚未选择转向。除实际关节分支外，也查询第六轴以零为参考的解，
+        # 防止贴近限位时只因最近解越界就排除整个点位。绝不改写返回的关节角。
+        current = tuple(self._at.joints)
+        for seed in dict.fromkeys((current, (*current[:5], 0.))):
+            try:
+                joints = self._driver.inverse(seed, target)
+                _check_joints(joints, "路径逆解", planned=True)
+            except Unreachable:
+                self._check()
+                continue
             self._check()
-            return False
-        self._check()
-        return True
+            return True
+        return False
 
     def _plan_part(self, start, target, parts, leaving=False):
         self._check()

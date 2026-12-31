@@ -1,13 +1,13 @@
 """抓取时以三指中心为基准，沿完整升降行程和收紧范围核对邻球间隙。单位为毫米。"""
 
-from math import atan2, ceil, dist, cos, degrees, hypot, isfinite, radians, sin, sqrt
+from math import atan2, ceil, dist, cos, degrees, hypot, isfinite, pi, radians, sin, sqrt
 
 import cv2
 import numpy as np
 
-from arm_motion import FEEDBACK_DEG, FEEDBACK_MM, MAX_PICK_TILT, POS_TOL, Unreachable, _error, _six
+from arm_motion import FEEDBACK_DEG, FEEDBACK_MM, HALF_TURN_DEG, MAX_PICK_TILT, POS_TOL, Unreachable, _error, _six
 from ball_vision import DIAMETER, MAX_DRIFT_MM
-from geometry import _rotation
+from geometry import _rotation, orientation_difference_deg
 from heights import BALLS
 
 
@@ -47,8 +47,48 @@ def inclined_rpy(yaw, angle, direction):
     a = radians(direction)
     axis = np.array((sin(a), -cos(a), 0.))
     r = cv2.Rodrigues(axis * radians(angle))[0] @ _rotation((180., 0., yaw))
+    return _rpy(r)
+
+
+def _rpy(r):
     return tuple(map(degrees, (atan2(r[2,1],r[2,2]), atan2(-r[2,0], hypot(r[0,0],r[1,0])),
                                atan2(r[1,0],r[0,0]))))
+
+
+def split_turns(start, end):
+    """生成相对转轴的另一条弧。恰好半圈时两个转向都须显式分段。"""
+    angle = orientation_difference_deg(start[3:],end[3:])
+    first = _rotation(start[3:])
+    last = _rotation(end[3:])
+    down = -sin(radians(FEEDBACK_DEG))
+    if angle == 0. or max(first[2,2],last[2,2]) >= down:
+        return
+    relative = first.T @ last
+    # 半圈的反对称部分为零，此时只需要轴线，无须区分轴的正负。
+    if angle >= HALF_TURN_DEG:
+        vector = cv2.Rodrigues(relative)[0].ravel()
+        turns = (pi,-pi)
+    else:
+        vector = np.array([relative[2,1]-relative[1,2],relative[0,2]-relative[2,0],
+                           relative[1,0]-relative[0,1]])
+        turns = (radians(angle)-2*pi,)
+    length = float(np.linalg.norm(vector))
+    if not length:
+        return
+    axis = vector/length
+    for turn in turns:
+        # 不能为反向转腕把手翻到朝上。工具轴竖直分量是常量加正弦，
+        # 在整个转角区间检查两端及内部极大值，不仅检查中点。
+        direction = axis if turn > 0 else -axis
+        base = (first[2] @ direction)*direction[2]
+        x = first[2,2]-base
+        y = first[2,0]*direction[1]-first[2,1]*direction[0]
+        peak = atan2(y,x) % (2*pi)
+        if peak <= abs(turn) and base+hypot(x,y) >= down:
+            continue
+        # 留出起止两端的反馈误差，避免从实际停点出发时越过半圈、改变旋转方向。
+        count = ceil(abs(degrees(turn))/(HALF_TURN_DEG-2*FEEDBACK_DEG))
+        yield tuple(_rpy(first @ cv2.Rodrigues(axis*(turn*i/count))[0]) for i in range(1,count))
 
 
 def _distance(x, y, dx, dy):
@@ -74,7 +114,7 @@ def _sweep(start, end, offset):
     rotation = _rotation(start[3:])
     axis = cv2.Rodrigues(rotation.T @ _rotation(end[3:]))[0]
     angle = float(np.linalg.norm(axis))
-    if angle >= np.pi-1e-8:
+    if orientation_difference_deg(start[3:],end[3:]) >= HALF_TURN_DEG:
         raise Unreachable("两姿态相差 180°，转腕方向不唯一。")
     n = max(1,ceil(angle/SWEEP_STEP))
     # 旋转点到转轴的距离不超过到工具点的距离。按二阶导数界补偿弦与弧的差。

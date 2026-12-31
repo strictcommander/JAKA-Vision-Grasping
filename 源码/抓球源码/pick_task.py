@@ -9,7 +9,7 @@ from time import monotonic
 
 import numpy as np
 
-from arm_motion import (MotionSpeed, MAX_PICK_TILT, pick_tilt_deg, check_tip_floor,
+from arm_motion import (MotionSpeed, HALF_TURN_DEG, MAX_PICK_TILT, pick_tilt_deg, check_tip_floor,
                         FEEDBACK_MM, FEEDBACK_DEG, Arm, _Point, Unreachable,
                         _check_joints, _close, _error, _segments)
 from ball_vision import DIAMETER, MAX_DRIFT_MM
@@ -20,7 +20,7 @@ from heights import _receive
 from pick_offsets import DEFAULTS
 from pick_score import segment_seconds
 from pick_clearance import (Blocked, PLANNED_OVERLAP_MM, GraspSpace, HAND_RADIUS, TRAVEL_RESERVE, _sweep, _overlap,
-                            inclined_rpy, tip_limit)
+                            inclined_rpy, split_turns, tip_limit)
 from registration import write_new, stamp
 
 GAP = 20
@@ -348,16 +348,37 @@ def _screen(arm,start,end):
 
 
 
-def _turning_paths(plan, space):
-    """横移中点先转完部分姿态。两段仍按实际笛卡尔插值检查，不在低处单独转腕。"""
+def _reverse_paths(plan,space):
+    """反向转腕只在高处进行，去回程经过相同的停点，避免直返又选回短弧。"""
+    if space.limit is None:
+        return
     start = plan.via[-1] if plan.via else plan.home
     end = plan.hover
-    rotations = tuple(_segments(start,end,minimum=8))
+    height = max(start[2],end[2])
+    for attitudes in split_turns(start,end):
+        via = []
+        for i,rpy in enumerate(attitudes,1):
+            t = i/(len(attitudes)+1)
+            xy = tuple(x+t*(y-x) for x,y in zip(start[:2],end[:2]))
+            via.append((*xy,height,*rpy))
+        if space.travel_clear((start,*via,end)) and space.travel_clear((end,*reversed(via),start)):
+            outbound = (*plan.via,*via)
+            yield replace(plan,via=outbound,back=(end,*reversed(outbound),plan.home))
+
+
+def _turning_paths(plan, space):
+    """沿短弧在高处提前转腕。"""
+    start = plan.via[-1] if plan.via else plan.home
+    end = plan.hover
     xy = tuple((x+y)/2 for x,y in zip(start[:2],end[:2]))
     high = max(start[2],end[2])
+    try:
+        rotations = tuple(_segments(start,end,minimum=8))
+    except Unreachable:
+        # 单段没有唯一转向时，仍可用两个各自方向明确的分段。
+        return
     for fraction in (.75,.9):
         rpy = rotations[round(len(rotations)*fraction)-1][3:]
-        # 同一水平位置和姿态下，升高中点只会增加沿途离桌与越球余量。
         for height in dict.fromkeys(((start[2]+end[2])/2,high,high+10.,high+20.,high+30.,high+40.)):
             via = (*xy,height,*rpy)
             if space.travel_clear((start,via,end)):
@@ -374,6 +395,9 @@ def _early_turn(plan):
 
 def _returns(plan, raised, speed):
     """先抬至横移高度，再比较直达、升高后直达和经过转腕点的回程。"""
+    if plan.back:
+        yield plan.back
+        return
     # 低放球位必须先回到正上方，再原地下降。该点即使直达也不能删除。
     end = (raised, plan.home) if raised != plan.home else (plan.home,)
     original = plan.inbound()
@@ -559,9 +583,14 @@ def _center_steps(arm,session,profiles,name,target,grasp_xy,preview,space,
             # 邻球可能只挡住中途。直接给出能越过最高球的高度，不从低到高逐档试。
             over = max(space.z+d+TRAVEL_RESERVE+space.angle_error for _,d,_ in space.obstacles)
             higher = elevated(plan.hover,max(h+Z_STEP,over))
-            if not space.travel_clear((raised,higher)):
-                higher = elevated(plan.hover,max(raised[2],h+diameter,higher[2]))
-            yield replace(plan,hover=higher)
+            if orientation_difference_deg(raised[3:],higher[3:]) < HALF_TURN_DEG:
+                if not space.travel_clear((raised,higher)):
+                    higher = elevated(plan.hover,max(raised[2],h+diameter,higher[2]))
+                yield replace(plan,hover=higher)
+            if can_reach(candidate.hover):
+                yield from _reverse_paths(candidate,space)
+            if can_reach(higher):
+                yield from _reverse_paths(replace(plan,hover=higher),space)
             if not shift_mm and can_reach(candidate.hover):
                 yield from _turning_paths(candidate,space)
                 yield _early_turn(candidate)
@@ -606,6 +635,7 @@ def _center_steps(arm,session,profiles,name,target,grasp_xy,preview,space,
                         break
                     candidate = Plan(hover,pick,origin,preview.via)
                     yield candidate
+                    yield from _reverse_paths(candidate,space)
                     yield from _turning_paths(candidate,space)
 
     def candidates():
