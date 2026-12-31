@@ -15,7 +15,7 @@ from pick_score import ROUND_SECONDS, choose, drop_distance, estimate, home_xy
 from ball_vision import DIAMETER, MAX_GAP_S, MIN_FRAMES, MIN_SPAN_S
 from grip_motion import Gripper
 from pick_task import (BALLS, PendingFrame, Task, UnconfirmedReturn, _camera_ready, CENTER_TOLERANCE_MM, center_feedback_mm,
-                       _check_drop, _fresh, at_home, plan_route, visible)
+                       _check_drop, _fresh, at_home, center_allowance_mm, plan_route, visible)
 
 
 ORDER = ("baseball", "tennis", "pingpong")
@@ -69,11 +69,9 @@ class Route:
 
     @classmethod
     def from_scene(cls, scene, name, plan, path, *, feedback=0., crowded=False):
-        budget = CENTER_TOLERANCE_MM - getattr(plan,"shift_mm",0.) - feedback
-        if not -1.e-9 <= budget <= CENTER_TOLERANCE_MM:
-            raise Blocked("抓取中心偏差已超出允许范围。")
+        budget = center_allowance_mm(plan,feedback)
         gap = plan.geometry.contact_gap(_rotation(plan.pick[3:])) if crowded else float("inf")
-        return cls(name, scene_positions(scene), plan, path, max(0.,budget), crowded, gap)
+        return cls(name, scene_positions(scene), plan, path, budget, crowded, gap)
 
     @property
     def center(self):

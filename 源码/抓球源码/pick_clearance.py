@@ -205,21 +205,32 @@ class GraspSpace:
         return self.z - max(self.limit, self.table + FEEDBACK_MM + self.angle_error)
 
     def pick_angles(self):
+        return () if self.table is None else self._angles_for_room(self.tilt_room())
+
+    @staticmethod
+    def _angles_for_room(room):
         """整度网格之外，补查最后一个未覆盖区间的中点，不取离桌极限。"""
-        if not self.big or self.table is None:
-            return ()
-        room = self.tilt_room()
         if room <= 0.:
             return ()
         last = min(MAX_PICK_TILT, degrees(asin(min(1.,room/HAND_RADIUS))))
-        whole = tuple(a for a in range(1, int(MAX_PICK_TILT)) if self.allowed_tilt(a))
+        whole = tuple(a for a in range(1, int(MAX_PICK_TILT)) if HAND_RADIUS*sin(radians(a)) < room)
         top = whole[-1] if whole else 0
         if last == MAX_PICK_TILT or last <= top:
             return whole[::-1]
         return (*reversed(whole), (top+last)/2.)
 
+    def tilt_adjustments(self, budget):
+        """低位乒乓球没有倾角余量时，按手指下探量计算三指中心所需的上调量。"""
+        if self.big or self.table is None or self.tilt_room() > 0.:
+            return
+        room = self.tilt_room()
+        for angle in sorted(self._angles_for_room(room + budget - POS_TOL)):
+            up = HAND_RADIUS*sin(radians(angle)) - room + POS_TOL
+            if 0. < up <= budget:
+                yield angle, up
+
     def allowed_tilt(self, angle):
-        # 实测离桌余量不足时不通过降低抓取点或抬高球心来凑倾角。
+        # 使用当前候选的三指中心高度，桌面基准和球心始终不变。
         if not 0. <= angle <= MAX_PICK_TILT:
             return False
         if angle == 0:
@@ -328,7 +339,7 @@ class GraspSpace:
             shift = HAND_LENGTH*sin(angle)
         else:
             shift = FINGER_LENGTH*sin(angle)
-            if self.big:
+            if self.big or end_tilt > 0.:
                 # t 从抓取端 0 到悬停端 1。只计算不高于邻球顶面及误差带的指段。
                 # 其侧移上界为 (h-climb*t)*(start+change*t)/cos(angle)，
                 # 来自轴向高度下界和 sin(x) <= x。取抛物线在整个区间的最大值。
