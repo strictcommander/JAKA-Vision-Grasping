@@ -36,7 +36,7 @@ from pick_auto import Automatic, Forecast, ORDER, available, same_positions, sce
 from pick_log import RunLog
 from pick_offsets import Corrections, DEFAULTS, MAX_DOWN, MAX_RIGHT, Offset, load_offsets, save_offsets
 from pick_task import (BALLS, DIAMETER, FRESH, UnconfirmedReturn, Task, confirmed_over_limit, frame,
-                       load_home, load_profiles, measure_home, pick_z, save_home, visible)
+                       load_home, load_profiles, measure_home, pick_z, save_home, single_target)
 
 from pick_glass import (BG, PANEL, WHITE, INK, MUTED, BLUE, GREEN, RED, GOLD, TINT, LINE,
                         GlassDesk, GlassButton, check, emblem, rounded_frame)
@@ -223,7 +223,7 @@ class Console:
             detail.bind("<Configure>",fit_detail)
             val=self.label(cell,"等待识别",13,MUTED,True)
             val.pack(fill="x",padx=p(14),pady=(p(5),p(7)))
-            btn=self.button(cell,"抓取"+name,lambda k=key:self.begin(k),True)
+            btn=self.button(cell,"单抓"+name+"（不避让其他球）",lambda k=key:self.begin(k),True)
             btn.pack(fill="x",padx=p(12),pady=(0,p(13)))
             self.rows[key]=(detail,val,btn)
         picture = self.desk.panel(25)
@@ -546,7 +546,7 @@ class Console:
             if ball and fresh:
                 if not locked:
                     try:
-                        visible(current,key)
+                        single_target(current,key)
                         valid=True
                     except ValueError as exc:
                         if ball.stable and ball.inside:
@@ -572,7 +572,7 @@ class Console:
             self.tip.config(text=self.link_note,fg=GOLD if self.link_note.startswith("通信暂停") else GREEN)
         else:
             hint = ("本轮球位已锁定，预览画面不会改变抓取目标。完成后重新识别。" if locked else
-                    "抓取前按邻球位置规划指缝和转腕方向。请确认路径上没有其他障碍。")
+                    "单抓不避让其他球。自动抓取只检查相邻格的球。请确认路径畅通。")
             self.tip.config(text=issue or hint,fg=GOLD if issue else MUTED)
 
     def record_home(self):
@@ -683,7 +683,7 @@ class Console:
                 note = f"抓取准备就绪  ·  已预检 {len(names)} 个球"
                 if isinstance(self.routes,Forecast):
                     first = len(self.routes)
-                    note = f"已预检  ·  {first} 个球可先抓，共 {len(names)} 个球"
+                    note = f"自动预检  ·  已找到 {first} 个可先抓的球，共 {len(names)} 个球"
                 self.prep_note.config(text=note,fg=GREEN)
             else:
                 self.prep_note.config(text=summary,fg=GOLD if self.device_issue else BLUE)
@@ -757,7 +757,7 @@ class Console:
                     if not available(self.shown):
                         raise ValueError("请等待格内球位稳定。")
                 else:
-                    selected=visible(self.shown,key)
+                    selected=single_target(self.shown,key)
             except (OSError, ValueError) as exc:
                 self.state.config(text=str(exc),fg=RED)
                 return
@@ -945,7 +945,7 @@ class Console:
             self.active_log=None
             self.attempted=None
             if self.checked_speeds is not None:
-                note = "邻球过近，放球后重算  ·  可点击自动抓取" if self.routes.recheck_after_release else "全部路线已就绪  ·  可点击自动抓取"
+                note = "首球已就绪，放球后重算  ·  可点击自动抓取" if self.routes.recheck_after_release else "全部路线已就绪  ·  可点击自动抓取"
                 self.prep_note.config(text=note,fg=GREEN)
             else:
                 self.prep_note.config(text="等待球位稳定",fg=MUTED)

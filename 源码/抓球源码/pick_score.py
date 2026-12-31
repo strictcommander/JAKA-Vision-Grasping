@@ -21,17 +21,23 @@ HAND_AND_CHECK = 1.6
 RELEASE = 1.6
 
 
-def drop_distance(session, home):
-    """以三指中心在台面的投影计算到九宫格外边的最近距离，格内记为零。"""
+def home_xy(session, home):
+    """把初始位三指中心投影到相机使用的台面坐标系。"""
     t = session.result
     offset = np.asarray(t["tcp_to_center_tool_mm"])
     pose = home["actual_position"]
-    origin, to_cell, grid = grid_geometry(session.table())
     xy = pose[:2] + ((_rotation(pose[3:]) - _rotation(t["reference_pose"][3:])) @ offset)[:2]
     matrix = np.asarray(t["matrix_mm"])
     point = np.linalg.solve(matrix[:2,:2],xy-matrix[:2,2])
     if not np.isfinite(point).all():
         raise ValueError("无法计算放球点到九宫格的距离。")
+    return point
+
+
+def drop_distance(session, home):
+    """以三指中心在台面的投影计算到九宫格外边的最近距离，格内记为零。"""
+    point = home_xy(session, home)
+    origin, to_cell, grid = grid_geometry(session.table())
     pos = to_cell @ (point-origin)
     if np.all((0. <= pos) & (pos <= 3.)):
         return 0.

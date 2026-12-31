@@ -1,22 +1,22 @@
 """抓取时以三指中心为基准，沿完整升降行程和收紧范围核对邻球间隙。单位为毫米。"""
 
-from math import atan2, ceil, dist, cos, degrees, hypot, isfinite, pi, radians, sin, sqrt
+from math import asin, atan2, ceil, dist, cos, degrees, hypot, isfinite, pi, radians, sin, sqrt
 
 import cv2
 import numpy as np
 
 from arm_motion import FEEDBACK_DEG, FEEDBACK_MM, HALF_TURN_DEG, MAX_PICK_TILT, POS_TOL, Unreachable, _error, _six
-from ball_vision import DIAMETER, MAX_DRIFT_MM
+from ball_vision import DIAMETER, MAX_DRIFT_MM, needs_clearance
 from geometry import _rotation, orientation_difference_deg
 from heights import BALLS
 
 
-PALM_SIDE = 75.
-PALM_HEIGHT = FINGER_LENGTH = 110.
+# 从掌心量到掌外沿和三指张开最远点，单位均为毫米。
+PALM_RADIUS = 50.
+HAND_RADIUS = 70.
+FINGER_LENGTH = 107.
+PALM_HEIGHT = 110.
 PAD_RADIUS = 15. / sqrt(2.)   # 正方形指截面的外接圆半径。
-PALM_RADIUS = PALM_SIDE / sqrt(2.)
-# 021S 零姿态模型最远顶点到掌轴 106.224 mm。高处转腕按全外廓计算。
-HAND_RADIUS = 107.
 HAND_LENGTH = PALM_HEIGHT + FINGER_LENGTH
 TRAVEL_RESERVE = 2. * FEEDBACK_MM
 SWEEP_STEP = radians(4.)
@@ -99,13 +99,12 @@ def _distance(x, y, dx, dy):
 
 
 def _fingers(mount):
-    # 单指居中，两侧指朝另外两角的对角线。外伸从方掌边缘算起。
-    # 两侧指根弯曲轴在掌心坐标约 (−31.86, ±25)，其到对角线的偏差也计入外廓。
-    for angle, reach, root_error in ((0., PALM_SIDE/2+15., .2),
-                                     (135., PALM_RADIUS+25., 5.),
-                                     (-135., PALM_RADIUS+25., 5.)):
+    # 量到指外沿的半径已含指宽。按各指方向覆盖收紧过程，保留指根偏差。
+    for angle, root_error in ((0., .2), (135., 5.), (-135., 5.)):
         a = radians(mount + angle)
-        yield reach*cos(a), reach*sin(a), PAD_RADIUS+root_error
+        rad = PAD_RADIUS + root_error
+        reach = HAND_RADIUS - rad
+        yield reach*cos(a), reach*sin(a), rad
 
 
 def _sweep(start, end, offset):
@@ -182,7 +181,7 @@ class GraspSpace:
                      and target.inside and target.stable)
         shift = np.asarray(target.arm_xy) - grasp_xy
         for key, other in balls.items():
-            if key == name:
+            if key == name or not needs_clearance(target, other):
                 continue
             xy = np.asarray(other.arm_xy) + reference
             if not other.stable or not np.isfinite(xy).all():
@@ -201,6 +200,24 @@ class GraspSpace:
             if hypot(x,y) <= HAND_RADIUS + radius + self.margin + FINGER_LENGTH*sin(radians(MAX_PICK_TILT)):
                 self.neighbors.append((x, y, radius, touch))
 
+    def tilt_room(self):
+        """由桌面和反馈余量求指尖还能下降的距离。"""
+        return self.z - max(self.limit, self.table + FEEDBACK_MM + self.angle_error)
+
+    def pick_angles(self):
+        """整度网格之外，补查最后一个未覆盖区间的中点，不取离桌极限。"""
+        if not self.big or self.table is None:
+            return ()
+        room = self.tilt_room()
+        if room <= 0.:
+            return ()
+        last = min(MAX_PICK_TILT, degrees(asin(min(1.,room/HAND_RADIUS))))
+        whole = tuple(a for a in range(1, int(MAX_PICK_TILT)) if self.allowed_tilt(a))
+        top = whole[-1] if whole else 0
+        if last == MAX_PICK_TILT or last <= top:
+            return whole[::-1]
+        return (*reversed(whole), (top+last)/2.)
+
     def allowed_tilt(self, angle):
         # 实测离桌余量不足时不通过降低抓取点或抬高球心来凑倾角。
         if not 0. <= angle <= MAX_PICK_TILT:
@@ -210,8 +227,7 @@ class GraspSpace:
         if self.table is None:
             return False
         # 同时满足规划离桌要求和原有误差保护，执行中独立检查每次实测下缘。
-        low = self.z - HAND_RADIUS*sin(radians(angle))
-        return low > self.limit and low > self.table + FEEDBACK_MM + self.angle_error
+        return HAND_RADIUS*sin(radians(angle)) < self.tilt_room()
 
     def clearance(self, r):
         """返回最小间隙。固定姿态竖直移动，水平投影覆盖下降、收紧和提起的全过程。"""

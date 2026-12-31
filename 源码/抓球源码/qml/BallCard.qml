@@ -115,7 +115,7 @@ Plate {
     }
     Pill {
         anchors {bottom:parent.bottom;bottomMargin:13;left:parent.left;right:parent.right;margins:13}
-        height:38; kind:"quiet"; text:"抓取"+card.ball.name
+        height:38; kind:"quiet"; text:"单抓"+card.ball.name+"（不避让其他球）"
         icon:"hand"; enabled:card.ball.enabled; objectName:card.ball.key
         onClicked:board.action(card.ball.key)
     }

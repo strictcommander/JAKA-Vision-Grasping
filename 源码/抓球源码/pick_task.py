@@ -12,7 +12,7 @@ import numpy as np
 from arm_motion import (MotionSpeed, HALF_TURN_DEG, MAX_PICK_TILT, pick_tilt_deg, check_tip_floor,
                         FEEDBACK_MM, FEEDBACK_DEG, Arm, _Point, Unreachable,
                         _check_joints, _close, _error, _segments)
-from ball_vision import DIAMETER, MAX_DRIFT_MM
+from ball_vision import DIAMETER, MAX_DRIFT_MM, needs_clearance
 from geometry import _rotation, orientation_difference_deg, over_error_limit
 from grip_motion import FINGERS, Gripper, load_profiles
 from heights import BALLS, CONTROLLER
@@ -178,23 +178,37 @@ def _camera_ready(scene, now=None):
         raise ValueError("没有新鲜的相机画面。")
 
 
-def _fresh(scene, now=None):
+def _fresh(scene, now=None, *, only=None):
     _camera_ready(scene, now)
     if getattr(scene, "locked", False):
         raise PendingFrame("正在等待下一轮球位识别。")
-    if scene.issues:
+    if only is not None and getattr(scene,"target_issues",None) is not None:
+        if only in scene.target_issues:
+            raise ValueError(scene.target_issues[only])
+    elif scene.issues:
         raise ValueError(scene.issues[0])
 
 
-def visible(scene, ball, *, now=None, allow_contact=False):
-    _fresh(scene, now)
+def _target(scene, ball):
     target = scene.balls.get(ball)
     if not target or not target.stable:
         raise PendingFrame(f"尚未稳定识别{BALLS[ball]}。")
     if not target.inside:
         raise ValueError("请将目标球心放到画面标出的九宫格内。")
+    return target
+
+
+def single_target(scene, ball, *, now=None):
+    """独立按钮只检查所选球。自动选序仍通过 visible 检查整幅画面。"""
+    _fresh(scene, now, only=ball)
+    return _target(scene, ball)
+
+
+def visible(scene, ball, *, now=None, allow_contact=False):
+    _fresh(scene, now)
+    target = _target(scene, ball)
     for name, other in scene.balls.items():
-        if name == ball:
+        if name == ball or not needs_clearance(target, other):
             continue
         if not other.stable:
             raise PendingFrame(f"{BALLS[name]}的位置仍在变化。")
@@ -556,7 +570,7 @@ def _center_steps(arm,session,profiles,name,target,grasp_xy,preview,space,
             return []
         chosen = [options[0]] if space.contact_indices else []
         if pick_tilt_deg(origin[3:]) > MAX_PICK_TILT:
-            for turn in (90.,120.,150.,60.):
+            for turn in (90.,120.,150.,180.,60.):
                 chosen.append(min(options,key=lambda item:abs((item[1][2]-origin[5]-turn+180)%360-180)))
         chosen.append(options[0])
         bins = {}
@@ -599,10 +613,13 @@ def _center_steps(arm,session,profiles,name,target,grasp_xy,preview,space,
         if space.table is None:
             return
         # 各方向只检查该倾角所需的净空高度。俯仰和绕腕独立选择，接近桌面时减小倾角。
-        ends = [a for a in range(1,int(MAX_PICK_TILT)) if space.big and space.allowed_tilt(a)]
+        ends = space.pick_angles()
         # 低位大倾角出发时先比较不同转腕角。常规起点优先保持同一转腕角并逐步增加倾角。
         if pick_tilt_deg(origin[3:]) > MAX_PICK_TILT:
-            order = ((item,a) for a in (10,8,12,15,5,9,11,13,14,7,6,4,3,2,1) for item in options)
+            # 若正抓不可达，先把同一转腕方向下可达的抓取点与所有悬停角配对。
+            # 否则还没试到较大的悬停角，其他方向的低位筛查就可能耗尽查询次数。
+            angles = (10,8,12,15,5,9,11,13,14,7,6,4,3,2,1)
+            order = ((item,a) for item in options for a in angles)
         else:
             order = ((item,a) for item in options for a in range(1,int(MAX_PICK_TILT)+1))
         for (rank,unit),angle in order:
@@ -620,7 +637,7 @@ def _center_steps(arm,session,profiles,name,target,grasp_xy,preview,space,
                 hover = elevated(high.hover,z)
                 if not space.travel_clear((hover,hover)):
                     continue
-                for end in (*reversed(ends),0):
+                for end in (*ends,0):
                     if end >= angle or (not end and not vertical):
                         continue
                     if not space.straightening_clear(gap,angle,z-high.pick[2],end):
@@ -968,20 +985,20 @@ class Task:
         self._step("检查标定与初始位")
         self.check()
         self._step("确认球位")
-        scene, target = self.inspect(lambda live: (live, visible(live, name)))
+        scene, target = self.inspect(lambda live: (live, single_target(live, name)))
         if dist(target.table_xy, selected.table_xy) > MAX_DRIFT_MM or target.cell != selected.cell:
             raise ValueError("点击后球位变化，请重新选择。")
         self._step("计算抓取点", "球心 XY (mm)  %.3f / %.3f" % tuple(target.table_xy))
         plan_for(self.session, self.home, self.profiles, name, target, offsets=self.offsets)
-        self.report(f"第 {target.cell} 格{BALLS[name]}    正在按当前球位计算往返高度和手腕朝向")
+        self.report(f"单抓第 {target.cell} 格{BALLS[name]}，不避让其他球")
         self._step("连接机械臂")
         with Arm(self.home, self.stop, speed=self.outbound_speed, connection=self.connection) as arm:
             self._step("核对初始姿态与模式")
             if not at_home(arm.read(), self.home):
                 raise ValueError("请先点击「回到初始位置」，再选择抓球。")
             self._verify_connection(arm)
-            self._step("规划抓取路径")
-            plan = plan_route(arm, self.session, self.home, self.profiles, name, target, scene,
+            self._step("规划抓取路径", "单抓，仅规划所选球，不避让其他球")
+            plan = plan_route(arm, self.session, self.home, self.profiles, name, target,
                               speed=self.outbound_speed, return_speed=self.return_speed, offsets=self.offsets)
             tag = f"第 {target.cell} 格   悬停 Z {plan.hover[2]:.1f} mm"
             self._step("复核路线与球位", tag)
@@ -989,7 +1006,6 @@ class Task:
             self.report(f"{tag}   连接灵巧手，直接张开并确认到位")
             resumed_at = None
             locked = False
-            known = dict(scene.balls)
 
             def on_pause(reason):
                 arm.pause_hand(reason)
@@ -1006,26 +1022,12 @@ class Task:
                 self.report("通信恢复   复核相机连接、标定和机械臂实际位置")
 
             def before_departure(live):
-                ball = visible(live, name)
+                ball = single_target(live, name)
                 if dist(ball.table_xy, target.table_xy) >= MAX_DRIFT_MM or ball.cell != target.cell:
                     raise ValueError("球位已变化，未出发。")
                 used = plan.shift_mm + dist(ball.table_xy,target.table_xy) + center_feedback_mm(self.session)
                 if not isfinite(used) or used > CENTER_TOLERANCE_MM + 1.e-9:
                     raise ValueError("三指中心可能超出允许偏差，未出发。")
-                if known.keys()-live.balls.keys():
-                    raise Blocked("出发前有邻球移出识别范围，请核对现场。")
-                # 锁定后只按本次预检通过的路线抓放。
-                for key, item in live.balls.items():
-                    if key == name:
-                        continue
-                    if key in known and (item.cell != known[key].cell or
-                                         dist(item.table_xy, known[key].table_xy) >= MAX_DRIFT_MM):
-                        raise ValueError(f"{BALLS[key]}位置已改变，请核对现场。")
-                    if dist(item.table_xy, target.table_xy) <= (DIAMETER[key]+DIAMETER[name])/2:
-                        raise Blocked(f"与{BALLS[key]}过近，未下降。")
-                    if key not in known:
-                        raise Blocked(f"出发前新增{BALLS[key]}，请核对现场。")
-                _check_drop(self.session,self.home,live.balls,name)
                 self._departure_target = ball
 
             def verify_resume():
@@ -1056,7 +1058,7 @@ class Task:
                     self.check()
                     locked = True
                     if self.lock_view is not None:
-                        self.lock_view(dict(known))
+                        self.lock_view({name:self._departure_target})
                     return self._execute_pick(arm, hand, plan, name, target, tag)
             except InterruptedError as exc:
                 if hand.error and not hand.error.startswith("已请求停止"):

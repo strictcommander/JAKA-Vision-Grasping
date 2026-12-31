@@ -55,6 +55,15 @@ class Ball:
     cell: int | None = None  # 从左上起按行编号 1 至 9。
 
 
+def needs_clearance(target, other):
+    """格内只看同格和周围八格。格外球没有格号，按实测位置检查。"""
+    if not other.inside or target.cell is None or other.cell is None:
+        return True
+    row, col = divmod(target.cell - 1, 3)
+    r, c = divmod(other.cell - 1, 3)
+    return abs(row - r) <= 1 and abs(col - c) <= 1
+
+
 @dataclass(frozen=True)
 class Scene:
     at: float
@@ -63,6 +72,8 @@ class Scene:
     issues: tuple
     locked: bool = False
     grid_issues: tuple | None = None
+    # 单抓只关心所选球自身是否重框或截边。全场问题仍供自动抓取和回位使用。
+    target_issues: dict[str,str] | None = None
 
 
 def _verify_model(net):
@@ -188,8 +199,10 @@ class BallVision:
             groups[CLASSES[int(cls)]].append(((x1, y1, x2, y2), score))
         balls, issues, occupied = {}, [], {}
         grid_issues = []
+        target_issues = {}
         def ambiguous(name, message, candidates):
-            # 手动抓取仍显示全画面问题。自动复查只排除框完全在九宫格外的残影或截边球。
+            target_issues[name] = message
+            # 自动复查只排除框完全在九宫格外的残影或截边球。
             issues.append(message)
             for (left,top,right,bottom), _ in candidates:
                 rect = np.float32(((left,top),(right,top),(right,bottom),(left,bottom)))
@@ -227,7 +240,8 @@ class BallVision:
             center = tuple(round(v) for v in ball.pixel)
             cv.drawMarker(marked, center, (28, 28, 28), cv.MARKER_CROSS, 21, 4, cv.LINE_AA)
             cv.drawMarker(marked, center, (255, 255, 255), cv.MARKER_CROSS, 21, 2, cv.LINE_AA)
-        return Scene(at, marked, balls, tuple(issues), grid_issues=tuple(grid_issues))
+        return Scene(at, marked, balls, tuple(issues), grid_issues=tuple(grid_issues),
+                     target_issues=target_issues)
 
     def frames(self, fixed_positions=None):
         """移向球后只送原始预览和锁定坐标，下一轮识别重新积累稳定记录。"""
